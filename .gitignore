@@ -1,0 +1,12 @@
+# Empaquetados locales
+*.7z
+*.zip
+
+# IDE
+.vs/
+.vscode/
+*.user
+
+# OS
+Thumbs.db
+Desktop.ini
