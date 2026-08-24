@@ -4,7 +4,7 @@ Consola de campo en **PowerShell** para mantenimiento Bejerman: planilla técnic
 
 Se abre como `.bat` en el puesto, sin instalar nada extra.
 
-> Fuente de verdad: `ST2.ps1`. Entregable de campo: `ST2ps.bat` (el mismo script, con cabecera para doble clic).
+> Fuente de verdad: `ST2.ps1`. Entregable de campo: `ST2-PS.bat` (el mismo script, con cabecera para doble clic).
 
 Las herramientas ST2 no representan productos ni posiciones oficiales de Thomson Reuters.
 
@@ -25,7 +25,7 @@ Las herramientas ST2 no representan productos ni posiciones oficiales de Thomson
 
 ## Ejecutar
 
-Doble clic en `ST2ps.bat`, o desde consola:
+Doble clic en `ST2-PS.bat`, o desde consola:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\ST2.ps1
@@ -36,7 +36,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\ST2.ps1
 ```
 ST2-BAT/
 ├── ST2.ps1       ← fuente (editar acá)
-└── ST2ps.bat     ← entregable de campo (mismo script + launcher)
+└── ST2-PS.bat    ← entregable de campo (mismo script + launcher)
 ```
 
 Si cambiás `ST2.ps1`, copiá el cuerpo al `.bat` (dejá la cabecera `@echo off` / `Invoke-Expression`) antes de llevarlo a un puesto.

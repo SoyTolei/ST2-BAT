@@ -5,7 +5,7 @@
 
 .NOTES
   Compatible con Windows PowerShell 5.1.
-  Fuente de verdad: ST2.ps1. Entregable embebido: ST2.bat.
+  Fuente de verdad: ST2.ps1. Entregable embebido: ST2-PS.bat.
   Version: ver $script:ST2Version
 #>
 
@@ -65,7 +65,7 @@ function Initialize-Console {
 #endregion
 
 #region Datos compartidos
-$script:ST2Version = '2026.08.11m'
+$script:ST2Version = '2026.08.24c'
 $script:MenuPad = '  '
 $script:RutaSB = $null
 $script:TerminalUser = "Terminal: $env:USERNAME"
@@ -352,6 +352,9 @@ function Get-FriendlyCountsText {
     local_nuevo     = 'Local mas nuevo (informativo)'
     relevantes      = 'Diferencias relevantes'
     destinos        = 'Destinos LOCAL unicos'
+    archivos        = 'Archivos'
+    carpetas        = 'Carpetas'
+    con_version     = 'Con version'
   }
   $lines = New-Object System.Collections.Generic.List[string]
   try {
@@ -1506,21 +1509,25 @@ function Show-MainMenu {
 function Show-RegistracionMenu {
   while ($true) {
     Write-MenuBox -Title 'MENU REGISTRACION Y DESREGISTRACION' -Items @(
-      '1 - Registrar DLLs'
-      '2 - Registrar Crystal Reports'
-      '3 - Registrar QR en Rojo'
-      '4 - Registrar TLB (SJ y FLEX)'
-      '5 - Registrar DCUBE'
-      '6 - Menu Principal'
+      '1 - Finalizar procesos del sistema'
+      '1.5 - Finalizar procesos (sesion actual)'
+      '2 - Registrar DLLs'
+      '3 - Registrar Crystal Reports'
+      '4 - Registrar QR en Rojo'
+      '5 - Registrar TLB (SJ y FLEX)'
+      '6 - Registrar DCUBE'
+      '7 - Menu Principal'
     )
     $menu = Read-MenuOption
     switch ($menu) {
-      '1' { Invoke-RegistrarDlls; Ask-ExitOrContinue }
-      '2' { Invoke-RegistrarCrystal; Ask-ExitOrContinue }
-      '3' { Invoke-RegistrarQrEnRojo; Ask-ExitOrContinue }
-      '4' { Invoke-RegistrarTlb; Ask-ExitOrContinue }
-      '5' { Invoke-RegistrarDcube; Ask-ExitOrContinue }
-      '6' { return }
+      '1' { Invoke-CerrarBejerman -Scope System; Ask-ExitOrContinue }
+      '1.5' { Invoke-CerrarBejerman -Scope Session; Ask-ExitOrContinue }
+      '2' { Invoke-RegistrarDlls; Ask-ExitOrContinue }
+      '3' { Invoke-RegistrarCrystal; Ask-ExitOrContinue }
+      '4' { Invoke-RegistrarQrEnRojo; Ask-ExitOrContinue }
+      '5' { Invoke-RegistrarTlb; Ask-ExitOrContinue }
+      '6' { Invoke-RegistrarDcube; Ask-ExitOrContinue }
+      '7' { return }
       default { continue }
     }
   }
@@ -1529,26 +1536,24 @@ function Show-RegistracionMenu {
 function Show-HerramientasMenu {
   while ($true) {
     Write-MenuBox -Title 'MENU HERRAMIENTAS TEC' -Items @(
-      '1 - Finalizar procesos del sistema'
-      '1.5 - Finalizar procesos (sesion actual)'
-      '2 - Desactivar DEP'
-      '3 - Comparar fechas entre UPDATES & Local'
-      '4 - Buscar archivos renombrados'
-      '5 - Quitar compatibilidad a ejecutables'
-      '6 - Lentitud Talonarios de RDP'
-      '7 - Lentitud al Emitir/Imprimir en RDP'
+      '1 - Desactivar DEP'
+      '2 - Comparar fechas entre UPDATES & Local'
+      '3 - Buscar archivos renombrados'
+      '4 - Quitar compatibilidad a ejecutables'
+      '5 - Lentitud Talonarios de RDP'
+      '6 - Lentitud al Emitir/Imprimir en RDP'
+      '7 - Inventario fechas y versiones (LOCAL)'
       '8 - Menu Principal'
     )
     $menu = Read-MenuOption
     switch ($menu) {
-      '1' { Invoke-CerrarBejerman -Scope System; Ask-ExitOrContinue }
-      '1.5' { Invoke-CerrarBejerman -Scope Session; Ask-ExitOrContinue }
-      '2' { Invoke-SetDep -Mode AlwaysOff; Ask-ExitOrContinue }
-      '3' { Invoke-CompararUpdatesFechas; Ask-ExitOrContinue }
-      '4' { Invoke-BuscarRenombrados; Ask-ExitOrContinue }
-      '5' { Invoke-QuitarCompatibilidad; Ask-ExitOrContinue }
-      '6' { Invoke-FixLentitudTalonariosRdp; Ask-ExitOrContinue }
-      '7' { Invoke-FixLentitudImpresionTerminalServer; Ask-ExitOrContinue }
+      '1' { Invoke-SetDep -Mode AlwaysOff; Ask-ExitOrContinue }
+      '2' { Invoke-CompararUpdatesFechas; Ask-ExitOrContinue }
+      '3' { Invoke-BuscarRenombrados; Ask-ExitOrContinue }
+      '4' { Invoke-QuitarCompatibilidad; Ask-ExitOrContinue }
+      '5' { Invoke-FixLentitudTalonariosRdp; Ask-ExitOrContinue }
+      '6' { Invoke-FixLentitudImpresionTerminalServer; Ask-ExitOrContinue }
+      '7' { Invoke-ExportarInventarioLocal; Ask-ExitOrContinue }
       '8' { return }
       default { continue }
     }
@@ -2608,6 +2613,143 @@ function Invoke-BuscarRenombrados {
     -Description 'Busca archivos/carpetas con nombres sospechosos (old, bak, copia, backup, temp, __, etc.) en la instalacion local.' `
     -Counts @{ analizados = $scanned; coincidencias = $hits.Count } `
     -FailList @($failList)
+}
+
+function Get-FileDetailVersions {
+  param([Parameter(Mandatory)][string]$Path)
+  $fileVer = '-'
+  $prodVer = '-'
+  try {
+    $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    $fv = ([string]$vi.FileVersion).Trim()
+    $pv = ([string]$vi.ProductVersion).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($fv)) { $fileVer = $fv }
+    if (-not [string]::IsNullOrWhiteSpace($pv)) { $prodVer = $pv }
+  } catch { }
+  return [pscustomobject]@{ FileVersion = $fileVer; ProductVersion = $prodVer }
+}
+
+function Invoke-ExportarInventarioLocal {
+  Clear-Host
+  Expand-ConsoleForWork
+  Write-RoutineHeader -Title 'INVENTARIO FECHAS Y VERSIONES (LOCAL)'
+  Reset-StepCounters
+
+  $base = $script:RutaSB
+  if ([string]::IsNullOrWhiteSpace($base) -or -not (Test-Path -LiteralPath $base)) {
+    Complete-Step -Status ERROR -Message 'Ruta local invalida o no disponible.'
+    Show-RoutineSummary -Title 'Inventario LOCAL'
+    return
+  }
+  $base = (Resolve-Path -LiteralPath $base).Path
+
+  Write-Host '[1/2] Leyendo archivos de la carpeta raiz (sin subcarpetas)...' -ForegroundColor White
+  Write-Host ("  Ruta: {0}" -f $base) -ForegroundColor DarkGray
+  Write-Host ''
+
+  $files = @()
+  try {
+    $files = @(Get-ChildItem -LiteralPath $base -File -Force -ErrorAction SilentlyContinue)
+  } catch { }
+
+  $total = $files.Count
+  if ($total -eq 0) {
+    Complete-Step -Status OBS -Message 'No se encontraron archivos en la carpeta raiz.'
+    Show-RoutineSummary -Title 'Inventario LOCAL'
+    return
+  }
+
+  $rows = New-Object System.Collections.Generic.List[object]
+  $i = 0
+  $withVer = 0
+  foreach ($f in $files) {
+    $i++
+    if (($i % 50) -eq 0 -or $i -eq $total) {
+      Write-SimpleProgress -Current $i -Total $total -Label $f.Name
+    }
+    $vers = Get-FileDetailVersions -Path $f.FullName
+    if ($vers.FileVersion -ne '-' -or $vers.ProductVersion -ne '-') { $withVer++ }
+    $rows.Add([pscustomobject]@{
+        Nombre         = $f.Name
+        Fecha          = $f.LastWriteTime
+        FileVersion    = $vers.FileVersion
+        ProductVersion = $vers.ProductVersion
+      })
+  }
+  if ($total -gt 0) { Write-Host '' }
+  Complete-Step -Status OK -Message 'Lectura de carpeta raiz completada.' -Detail ("archivos={0}" -f $total)
+
+  Write-Host '[2/2] Armando TXT...' -ForegroundColor White
+
+  $ordered = @($rows | Sort-Object Nombre)
+  $nameW = 28
+  foreach ($r in $ordered) {
+    if ($r.Nombre.Length -gt $nameW) { $nameW = $r.Nombre.Length }
+  }
+  $nameW = [Math]::Min($nameW, 60)
+
+  $rule = ('=' * 110)
+  $thin = ('-' * 110)
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.AppendLine($rule)
+  [void]$sb.AppendLine('  INVENTARIO LOCAL  |  carpeta raiz (sin subcarpetas)')
+  [void]$sb.AppendLine($rule)
+  [void]$sb.AppendLine(('  Equipo : {0}' -f $env:COMPUTERNAME))
+  [void]$sb.AppendLine(('  Usuario: {0}' -f $env:USERNAME))
+  [void]$sb.AppendLine(('  Fecha  : {0:dd/MM/yyyy HH:mm:ss}' -f (Get-Date)))
+  [void]$sb.AppendLine(('  Ruta   : {0}' -f $base))
+  [void]$sb.AppendLine(('  Total  : {0} archivos  |  {1} con version' -f $total, $withVer))
+  [void]$sb.AppendLine($rule)
+  [void]$sb.AppendLine('')
+  [void]$sb.AppendLine(('  {0}  {1,-19}  {2,-22}  {3}' -f 'ARCHIVO'.PadRight($nameW), 'FECHA MODIFICACION', 'VERSION ARCHIVO', 'VERSION PRODUCTO'))
+  [void]$sb.AppendLine(('  {0}  {1,-19}  {2,-22}  {3}' -f (('-' * $nameW)), ('-' * 19), ('-' * 22), ('-' * 22)))
+  foreach ($r in $ordered) {
+    [void]$sb.AppendLine(('  {0}  {1:yyyy-MM-dd HH:mm:ss}  {2,-22}  {3}' -f $r.Nombre.PadRight($nameW), $r.Fecha, $r.FileVersion, $r.ProductVersion))
+  }
+  [void]$sb.AppendLine('')
+  [void]$sb.AppendLine($rule)
+  [void]$sb.AppendLine('  Fin del inventario (solo raiz).')
+  [void]$sb.AppendLine($rule)
+
+  $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+  $name = ('ST2_INVENTARIO_LOCAL_{0}.txt' -f $stamp)
+  $saved = $null
+  $candidates = New-Object System.Collections.Generic.List[string]
+  try {
+    $desk = [Environment]::GetFolderPath('Desktop')
+    if ($desk) { $candidates.Add((Join-Path $desk $name)) }
+  } catch { }
+  if ($script:LogDir) { $candidates.Add((Join-Path $script:LogDir $name)) }
+
+  $utf8 = New-Object System.Text.UTF8Encoding $true
+  $text = $sb.ToString()
+  foreach ($p in $candidates) {
+    try {
+      $dir = Split-Path -Parent $p
+      if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+        $null = New-Item -ItemType Directory -Path $dir -Force
+      }
+      [System.IO.File]::WriteAllText($p, $text, $utf8)
+      $saved = $p
+      break
+    } catch { }
+  }
+
+  if (-not $saved) {
+    Complete-Step -Status ERROR -Message 'No se pudo guardar el TXT.'
+    Show-RoutineSummary -Title 'Inventario LOCAL'
+    return
+  }
+
+  Complete-Step -Status OK -Message 'Inventario generado.' -Detail $saved
+  Write-Host ("  Archivo: {0}" -f $saved) -ForegroundColor Cyan
+  Write-Host '  Se abre con el Bloc de notas.' -ForegroundColor DarkGray
+  try { Start-Process -FilePath 'notepad.exe' -ArgumentList $saved | Out-Null } catch { }
+
+  Write-RoutineFooter -Title 'INVENTARIO LOCAL COMPLETADO'
+  Show-RoutineSummary -Title 'Inventario LOCAL' `
+    -Description ('Exporta nombre, fecha, version de archivo y version producto de la carpeta raiz local. TXT: {0}' -f $saved) `
+    -Counts @{ archivos = $total; con_version = $withVer }
 }
 
 function Get-TargetUserRegistryRoot {
