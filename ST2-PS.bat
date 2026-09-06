@@ -2,15 +2,41 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
-start "Soluciones Tecnologicas Bejerman" powershell.exe -NoProfile -ExecutionPolicy Bypass -NoLogo -Command "$script:ST2Self='%~f0'; Invoke-Expression ([System.IO.File]::ReadAllText('%~f0'))"
+set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%PS%" if exist "%SystemRoot%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" set "PS=%SystemRoot%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%PS%" set "PS=powershell.exe"
+"%PS%" -NoProfile -Command "if ($PSVersionTable.PSVersion.Major -lt 3) { exit 2 } else { exit 0 }"
+if errorlevel 1 (
+  echo.
+  echo ST2 requiere Windows PowerShell 3.0 o superior.
+  echo.
+  echo Windows 7 / Server 2008 R2: instale WMF 5.1
+  echo   Windows Management Framework 5.1 ^(Microsoft^)
+  echo Windows 8 / Server 2012 y posteriores: ya viene incluido.
+  echo.
+  pause
+  exit /b 1
+)
+set "CMD=$script:ST2Self='%~f0'; Invoke-Expression ([System.IO.File]::ReadAllText('%~f0',[System.Text.Encoding]::UTF8))"
+set "BUILD=0"
+for /f "tokens=3" %%B in ('reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentBuild 2^>nul') do set "BUILD=%%B"
+set /a BUILD=%BUILD% 2>nul
+if not defined BUILD set "BUILD=0"
+if %BUILD% LSS 17763 goto :legacy
+if exist "%SystemRoot%\System32\conhost.exe" (
+  start "ST2 - Acceso" "%SystemRoot%\System32\conhost.exe" -- "%PS%" -NoProfile -ExecutionPolicy Bypass -NoLogo -Command "%CMD%"
+  exit /b 0
+)
+:legacy
+start "ST2 - Acceso" "%PS%" -NoProfile -ExecutionPolicy Bypass -NoLogo -Command "%CMD%"
 exit /b 0
-#>
-<#
+#><#
 .SYNOPSIS
   Soluciones Tecnologicas Bejerman - herramienta TEC (PowerShell)
 
 .NOTES
-  Compatible con Windows PowerShell 5.1.
+  Compatible con Windows 7 SP1 / Server 2008 R2 en adelante.
+  Requiere Windows PowerShell 3.0+ (en Windows 7 instale WMF 5.1).
   Fuente de verdad: ST2.ps1. Entregable embebido: ST2-PS.bat.
   Version: ver $script:ST2Version
 #>
@@ -18,7 +44,264 @@ exit /b 0
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
+function Test-ST2PowerShellVersion {
+  $major = 0
+  try { $major = [int]$PSVersionTable.PSVersion.Major } catch { }
+  if ($major -ge 3) { return }
+  Write-Host ''
+  Write-Host 'ST2 requiere Windows PowerShell 3.0 o superior.' -ForegroundColor Yellow
+  Write-Host 'Windows 7 / Server 2008 R2: instale WMF 5.1 (Windows Management Framework).' -ForegroundColor Yellow
+  Write-Host 'Windows 8 / Server 2012 y posteriores ya lo incluyen.' -ForegroundColor DarkGray
+  Write-Host ''
+  try { Read-Host 'ENTER' | Out-Null } catch { }
+  exit 1
+}
+
+function Get-ST2WinDir {
+  if ($env:WINDIR) { return $env:WINDIR.TrimEnd('\') }
+  return 'C:\Windows'
+}
+
+function Get-ST2OsBuild {
+  try {
+    $v = [Environment]::OSVersion.Version
+    return ([int]$v.Build)
+  } catch {
+    return 0
+  }
+}
+
+Test-ST2PowerShellVersion
+
 #region Elevacion y consola
+function Initialize-AccessConsole {
+  param(
+    [int]$WantW = 48,
+    [int]$WantH = 11
+  )
+
+  $script:AccessConsoleWidth = $WantW
+
+  try {
+    # UTF-8 codepage / VT: en Windows 7 suele romper la fuente de consola.
+    if ((Get-ST2OsBuild) -ge 9600) {
+      & $env:ComSpec /c 'chcp 65001 >nul' 2>$null | Out-Null
+    }
+    & $env:ComSpec /c "mode con: cols=$WantW lines=$WantH" 2>$null | Out-Null
+  } catch { }
+
+  try {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::UTF8
+  } catch { }
+
+  try {
+    if ((Get-ST2OsBuild) -ge 10240) {
+      if (-not ('ST2ConsoleVT' -as [type])) {
+        Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class ST2ConsoleVT {
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr GetStdHandle(int nStdHandle);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+  public const int STD_OUTPUT_HANDLE = -11;
+  public const uint ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004;
+}
+'@
+      }
+      $h = [ST2ConsoleVT]::GetStdHandle([ST2ConsoleVT]::STD_OUTPUT_HANDLE)
+      [uint32]$mode = 0
+      if ([ST2ConsoleVT]::GetConsoleMode($h, [ref]$mode)) {
+        [ST2ConsoleVT]::SetConsoleMode($h, ($mode -bor [ST2ConsoleVT]::ENABLE_VIRTUAL_TERMINAL_PROCESSING)) | Out-Null
+      }
+    }
+  } catch { }
+
+  try {
+    $host.UI.RawUI.WindowTitle = 'ST2 - Acceso'
+    $host.UI.RawUI.BackgroundColor = 'Black'
+    $host.UI.RawUI.ForegroundColor = 'White'
+
+    $buf = $host.UI.RawUI.BufferSize
+    $win = $host.UI.RawUI.WindowSize
+
+    if ($win.Width -gt $WantW -or $win.Height -gt $WantH) {
+      $win.Width = [Math]::Min($WantW, $buf.Width)
+      $win.Height = [Math]::Min($WantH, $buf.Height)
+      $host.UI.RawUI.WindowSize = $win
+    }
+
+    $buf = $host.UI.RawUI.BufferSize
+    if ($buf.Width -ne $WantW -or $buf.Height -ne $WantH) {
+      $buf.Width = $WantW
+      $buf.Height = $WantH
+      $host.UI.RawUI.BufferSize = $buf
+    }
+
+    $win = $host.UI.RawUI.WindowSize
+    $win.Width = $WantW
+    $win.Height = $WantH
+    $host.UI.RawUI.WindowSize = $win
+    Clear-Host
+  } catch {
+    try {
+      [Console]::SetBufferSize($WantW, $WantH)
+      [Console]::SetWindowSize($WantW, $WantH)
+      Clear-Host
+    } catch {
+      try { Clear-Host } catch { }
+    }
+  }
+
+  try {
+    if (-not ('ST2ConsoleWin' -as [type])) {
+      Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class ST2ConsoleWin {
+  [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+}
+'@
+    }
+
+    $hwnd = [ST2ConsoleWin]::GetConsoleWindow()
+    if ($hwnd -ne [IntPtr]::Zero) {
+      $pxW = ($WantW * 9) + 18
+      $pxH = ($WantH * 17) + 45
+      $screenW = [ST2ConsoleWin]::GetSystemMetrics(0)
+      $screenH = [ST2ConsoleWin]::GetSystemMetrics(1)
+      $x = [int](($screenW - $pxW) / 2)
+      $y = [int](($screenH - $pxH) / 2)
+      [ST2ConsoleWin]::MoveWindow($hwnd, $x, $y, $pxW, $pxH, $true) | Out-Null
+    }
+  } catch { }
+}
+
+function Show-AccessScreen {
+  param(
+    [string[]]$ExtraLines = @(),
+    [string[]]$ExtraColors = @(),
+    [switch]$PromptForKey,
+    [switch]$Denied
+  )
+
+  if ($Denied) {
+    $body = @(
+      @{ Text = 'Suite ST2 - Soluciones Tecnologicas para Bejerman SQL'; Color = 'Cyan'; Style = 'Normal' }
+      @{ Text = ''; Color = 'White'; Style = 'Normal' }
+      @{ Text = 'Acceso denegado.'; Color = 'Red'; Style = 'Normal' }
+    )
+  } else {
+    $body = @(
+      @{ Text = 'Suite ST2 - Soluciones Tecnologicas para Bejerman SQL'; Color = 'Cyan'; Style = 'Normal' }
+      @{ Text = ''; Color = 'White'; Style = 'Normal' }
+      @{ Text = 'Acceso restringido. Ingrese la contraseña.'; Color = 'Yellow'; Style = 'Italic' }
+    )
+
+    for ($i = 0; $i -lt $ExtraLines.Count; $i++) {
+      $color = if ($i -lt $ExtraColors.Count -and $ExtraColors[$i]) { $ExtraColors[$i] } else { 'Red' }
+      if ($body[-1].Text -ne '') { $body += @{ Text = ''; Color = 'White'; Style = 'Normal' } }
+      $body += @{ Text = $ExtraLines[$i]; Color = $color; Style = 'Normal' }
+    }
+  }
+
+  $innerW = 34
+  foreach ($row in $body) {
+    if ($row.Text -and $row.Text.Length -gt $innerW) { $innerW = $row.Text.Length }
+  }
+  if ($PromptForKey) {
+    $keyLabel = 'Clave:'
+    if (($keyLabel.Length + 2) -gt $innerW) { $innerW = $keyLabel.Length + 2 }
+  }
+
+  $frameW = $innerW + 2
+  $cols = $frameW + 4
+  $rows = $body.Count + $(if ($PromptForKey) { 2 } else { 0 }) + 3
+  Initialize-AccessConsole -WantW $cols -WantH $rows
+
+  $left = [Math]::Max(1, [int](($cols - $frameW) / 2))
+  $pad = ' ' * $left
+  $rule = $pad + ('=' * $frameW)
+  $soft = $pad + ('-' * $frameW)
+
+  try { Clear-Host } catch { }
+  Write-Host ''
+  Write-Host $rule -ForegroundColor DarkCyan
+  Write-Host ''
+
+  foreach ($row in $body) {
+    if ([string]::IsNullOrEmpty($row.Text)) {
+      Write-Host ''
+      continue
+    }
+    $linePad = $left + [Math]::Max(0, [int](($frameW - $row.Text.Length) / 2))
+    $line = (' ' * $linePad) + $row.Text
+    if ($row.Style -eq 'Italic' -and (Get-ST2OsBuild) -ge 10240) {
+      $line = (' ' * $linePad) + ([char]27 + '[3m' + $row.Text + [char]27 + '[0m')
+    }
+    Write-Host $line -ForegroundColor $row.Color
+  }
+
+  if ($PromptForKey) {
+    Write-Host ''
+    Write-Host $soft -ForegroundColor DarkGray
+    $label = 'Clave: '
+    $linePad = $left + [Math]::Max(0, [int](($frameW - $label.Length) / 2))
+    Write-Host -NoNewline ((' ' * $linePad) + $label)
+    return Read-Host -AsSecureString
+  }
+
+  Write-Host ''
+  Write-Host $rule -ForegroundColor DarkCyan
+  return $null
+}
+
+function Test-ST2Password {
+  param([Security.SecureString]$SecureInput)
+
+  $expectedHash = 'a391382e4e470001b1afd868105cd91086ea35e8e3968119e4f2458bc51466fc'
+  $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecureInput)
+  try {
+    $plain = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+  } finally {
+    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+  }
+
+  $bytes = [Text.Encoding]::UTF8.GetBytes($plain)
+  $hash = [System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
+  $hex = -join ($hash | ForEach-Object { $_.ToString('x2') })
+  return ($hex -ceq $expectedHash)
+}
+
+function Request-ST2Access {
+  param([int]$MaxAttempts = 3)
+
+  if ($env:ST2_AUTH_OK -eq '1') { return }
+
+  for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+    $extra = @()
+    $colors = @()
+    if ($attempt -gt 1) {
+      $extra = @('Clave incorrecta.', ("Intento {0} de {1}." -f ($attempt - 1), $MaxAttempts))
+      $colors = @('Red', 'DarkGray')
+    }
+
+    $secureInput = Show-AccessScreen -ExtraLines $extra -ExtraColors $colors -PromptForKey
+    if (Test-ST2Password -SecureInput $secureInput) {
+      $env:ST2_AUTH_OK = '1'
+      return
+    }
+
+    if ($attempt -lt $MaxAttempts) { Start-Sleep -Seconds 1 }
+  }
+
+  Show-AccessScreen -Denied
+  Start-Sleep -Seconds 2
+  exit 1
+}
+
 function Test-IsAdministrator {
   $id = [Security.Principal.WindowsIdentity]::GetCurrent()
   $p = New-Object Security.Principal.WindowsPrincipal($id)
@@ -29,18 +312,28 @@ function Request-Elevation {
   if (Test-IsAdministrator) { return }
   $target = $null
   if ($script:ST2Self -and (Test-Path -LiteralPath $script:ST2Self)) { $target = $script:ST2Self }
-  elseif ($PSCommandPath) { $target = $PSCommandPath }
-  elseif ($MyInvocation.MyCommand.Path) { $target = $MyInvocation.MyCommand.Path }
+  if (-not $target) {
+    try {
+      $p = Get-Variable -Name PSCommandPath -ValueOnly -ErrorAction SilentlyContinue
+      if ($p) { $target = $p }
+    } catch { }
+  }
+  if (-not $target) {
+    try { if ($MyInvocation.MyCommand.Path) { $target = $MyInvocation.MyCommand.Path } } catch { }
+  }
   if (-not $target) {
     Write-Host 'No se pudo re-lanzar como administrador. Ejecute este archivo como admin.'
     Read-Host 'ENTER'
     exit 1
   }
   $escaped = $target.Replace("'", "''")
-  $cmd = "`$script:ST2Self='$escaped'; Invoke-Expression ([System.IO.File]::ReadAllText('$escaped'))"
+  $cmd = "`$env:ST2_AUTH_OK='1'; `$script:ST2Self='$escaped'; Invoke-Expression ([System.IO.File]::ReadAllText('$escaped',[System.Text.Encoding]::UTF8))"
+  $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
   $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = 'powershell.exe'
-  $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NoLogo -Command $cmd"
+  $psi.FileName = $psExe
+  $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NoLogo -Command `"$cmd`""
+  $psi.UseShellExecute = $true
   $psi.Verb = 'runas'
   try { [Diagnostics.Process]::Start($psi) | Out-Null } catch {
     Write-Host 'Elevacion cancelada o fallida.'
@@ -84,7 +377,7 @@ function Initialize-Console {
 #endregion
 
 #region Datos compartidos
-$script:ST2Version = '2026.08.24c'
+$script:ST2Version = '2026.09.03b'
 $script:MenuPad = '  '
 $script:RutaSB = $null
 $script:TerminalUser = "Terminal: $env:USERNAME"
@@ -1026,16 +1319,18 @@ function Write-Status {
 }
 
 function Get-SysRegDir {
-  if (Test-Path -LiteralPath 'C:\Windows\SysWOW64') {
-    return 'C:\Windows\SysWOW64'
-  }
-  return 'C:\Windows\System32'
+  $win = Get-ST2WinDir
+  $wow = Join-Path $win 'SysWOW64'
+  if (Test-Path -LiteralPath $wow) { return $wow }
+  return (Join-Path $win 'System32')
 }
 
 function Get-RegAsmPath {
+  $win = Get-ST2WinDir
   $candidates = @(
-    'C:\WINDOWS\Microsoft.NET\Framework\v4.0.30319\RegAsm.exe'
-    'C:\WINDOWS\Microsoft.NET\Framework64\v4.0.30319\RegAsm.exe'
+    (Join-Path $win 'Microsoft.NET\Framework\v4.0.30319\RegAsm.exe')
+    (Join-Path $win 'Microsoft.NET\Framework64\v4.0.30319\RegAsm.exe')
+    (Join-Path $win 'Microsoft.NET\Framework\v2.0.50727\RegAsm.exe')
   )
   foreach ($p in $candidates) {
     if (Test-Path -LiteralPath $p) { return $p }
@@ -1095,10 +1390,11 @@ function Invoke-RegAsm {
   # Probar x86 y, si falla por imagen/bitness, x64
   $regAsmList = New-Object System.Collections.Generic.List[string]
   [void]$regAsmList.Add($RegAsmPath)
+  $win = Get-ST2WinDir
   $alt = if ($RegAsmPath -match 'Framework64') {
-    'C:\WINDOWS\Microsoft.NET\Framework\v4.0.30319\RegAsm.exe'
+    (Join-Path $win 'Microsoft.NET\Framework\v4.0.30319\RegAsm.exe')
   } else {
-    'C:\WINDOWS\Microsoft.NET\Framework64\v4.0.30319\RegAsm.exe'
+    (Join-Path $win 'Microsoft.NET\Framework64\v4.0.30319\RegAsm.exe')
   }
   if ((Test-Path -LiteralPath $alt) -and ($alt -ne $RegAsmPath)) { [void]$regAsmList.Add($alt) }
 
@@ -1187,9 +1483,10 @@ function Invoke-RegAsm {
 
 # Bejerman es 32-bit: siempre SysWOW64\regsvr32 en Windows x64
 function Get-RegSvr32Path {
-  $wow = 'C:\Windows\SysWOW64\regsvr32.exe'
+  $win = Get-ST2WinDir
+  $wow = Join-Path $win 'SysWOW64\regsvr32.exe'
   if (Test-Path -LiteralPath $wow) { return $wow }
-  return 'C:\Windows\System32\regsvr32.exe'
+  return (Join-Path $win 'System32\regsvr32.exe')
 }
 
 function Invoke-RegSvr32 {
@@ -1755,12 +2052,15 @@ function Invoke-PlanillaTecnica {
   # 5/5
   Write-Host '[5/5] Abriendo administradores ODBC...'
   $odbcOpened = 0
-  if (Test-Path 'C:\WINDOWS\SysWOW64\odbcad32.exe') {
-    Start-Process -FilePath 'C:\WINDOWS\SysWOW64\odbcad32.exe' -ErrorAction SilentlyContinue
+  $win = Get-ST2WinDir
+  $odbcWow = Join-Path $win 'SysWOW64\odbcad32.exe'
+  $odbc32 = Join-Path $win 'System32\odbcad32.exe'
+  if (Test-Path -LiteralPath $odbcWow) {
+    Start-Process -FilePath $odbcWow -ErrorAction SilentlyContinue
     $odbcOpened++
   }
-  if (Test-Path 'C:\Windows\System32\odbcad32.exe') {
-    Start-Process -FilePath 'C:\Windows\System32\odbcad32.exe' -ErrorAction SilentlyContinue
+  if (Test-Path -LiteralPath $odbc32) {
+    Start-Process -FilePath $odbc32 -ErrorAction SilentlyContinue
     $odbcOpened++
   }
   if ($odbcOpened -eq 0) {
@@ -2776,18 +3076,42 @@ function Get-TargetUserRegistryRoot {
   $candidates = New-Object System.Collections.Generic.List[string]
 
   try {
-    $explorers = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction SilentlyContinue
+    $explorers = $null
+    try { $explorers = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop } catch { }
+    if (-not $explorers) {
+      try { $explorers = Get-WmiObject Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop } catch { }
+    }
     foreach ($p in @($explorers)) {
-      $owner = Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction SilentlyContinue
-      if ($owner -and $owner.User) {
-        $account = if ($owner.Domain) { '{0}\{1}' -f $owner.Domain, $owner.User } else { $owner.User }
+      $user = $null
+      $domain = $null
+      try {
+        $owner = Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction Stop
+        if ($owner) { $user = $owner.User; $domain = $owner.Domain }
+      } catch {
+        try {
+          $owner = $p.GetOwner()
+          if ($owner -and $owner.ReturnValue -eq 0) {
+            $user = $owner.User
+            $domain = $owner.Domain
+          } elseif ($owner -and $owner.User) {
+            $user = $owner.User
+            $domain = $owner.Domain
+          }
+        } catch { }
+      }
+      if ($user) {
+        $account = if ($domain) { '{0}\{1}' -f $domain, $user } else { $user }
         $candidates.Add($account)
       }
     }
   } catch { }
 
   try {
-    $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+    $cs = $null
+    try { $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop } catch { }
+    if (-not $cs) {
+      try { $cs = Get-WmiObject Win32_ComputerSystem -ErrorAction Stop } catch { }
+    }
     if ($cs -and $cs.UserName) { $candidates.Add([string]$cs.UserName) }
   } catch { }
 
@@ -2920,6 +3244,8 @@ function Invoke-FixLentitudImpresionTerminalServer {
 
 #region Main
 function Start-ST2 {
+  Test-ST2PowerShellVersion
+  Request-ST2Access
   Request-Elevation
   Initialize-Console
   Initialize-ST2Log
