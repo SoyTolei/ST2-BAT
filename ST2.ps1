@@ -12,11 +12,21 @@
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
+if (-not (Get-Variable -Name ST2Self -Scope Script -ErrorAction SilentlyContinue)) {
+  $script:ST2Self = $null
+}
 
 function Test-ST2PowerShellVersion {
   $major = 0
   try { $major = [int]$PSVersionTable.PSVersion.Major } catch { }
   if ($major -ge 3) { return }
+  try {
+    Initialize-ST2ConsoleWinType
+    $hwnd = [ST2ConsoleWin]::GetConsoleWindow()
+    if ($hwnd -ne [IntPtr]::Zero) {
+      [ST2ConsoleWin]::ShowWindow($hwnd, [ST2ConsoleWin]::SW_SHOW) | Out-Null
+    }
+  } catch { }
   Write-Host ''
   Write-Host 'ST2 requiere Windows PowerShell 3.0 o superior.' -ForegroundColor Yellow
   Write-Host 'Windows 7 / Server 2008 R2: instale WMF 5.1 (Windows Management Framework).' -ForegroundColor Yellow
@@ -40,49 +50,109 @@ function Get-ST2OsBuild {
   }
 }
 
-Test-ST2PowerShellVersion
-
 #region Elevacion y consola
+function Initialize-ST2ConsoleWinType {
+  if ('ST2ConsoleWin' -as [type]) { return }
+  Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class ST2ConsoleWin {
+  [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+  [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref RECT pvParam, uint fWinIni);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  public const int SW_HIDE = 0;
+  public const int SW_SHOW = 5;
+  public const uint SPI_GETWORKAREA = 0x0030;
+}
+'@
+}
+
+function Set-AccessConsoleSize {
+  param(
+    [int]$WantW = 58,
+    [int]$WantH = 10
+  )
+
+  # Buffer = ventana exacta (sin scrollbar). Primero achicar ventana, despues buffer.
+  try {
+    $ui = $host.UI.RawUI
+    $buf = $ui.BufferSize
+    $win = $ui.WindowSize
+
+    $tmpW = [Math]::Min($WantW, [Math]::Max(1, $buf.Width))
+    $tmpH = [Math]::Min($WantH, [Math]::Max(1, $buf.Height))
+    if ($win.Width -ne $tmpW -or $win.Height -ne $tmpH) {
+      $win.Width = $tmpW
+      $win.Height = $tmpH
+      $ui.WindowSize = $win
+    }
+
+    $buf = $ui.BufferSize
+    if ($buf.Width -ne $WantW -or $buf.Height -ne $WantH) {
+      $buf.Width = $WantW
+      $buf.Height = $WantH
+      $ui.BufferSize = $buf
+    }
+
+    $win = $ui.WindowSize
+    if ($win.Width -ne $WantW -or $win.Height -ne $WantH) {
+      $win.Width = $WantW
+      $win.Height = $WantH
+      $ui.WindowSize = $win
+    }
+  } catch { }
+}
+
+function Move-ST2ConsoleToCenter {
+  try {
+    Initialize-ST2ConsoleWinType
+    $hwnd = [ST2ConsoleWin]::GetConsoleWindow()
+    if ($hwnd -eq [IntPtr]::Zero) { return }
+
+    $rect = New-Object ST2ConsoleWin+RECT
+    if (-not [ST2ConsoleWin]::GetWindowRect($hwnd, [ref]$rect)) { return }
+
+    $work = New-Object ST2ConsoleWin+RECT
+    if (-not [ST2ConsoleWin]::SystemParametersInfo([ST2ConsoleWin]::SPI_GETWORKAREA, 0, [ref]$work, 0)) { return }
+
+    $w = $rect.Right - $rect.Left
+    $h = $rect.Bottom - $rect.Top
+    if ($w -le 0 -or $h -le 0) { return }
+
+    $areaW = $work.Right - $work.Left
+    $areaH = $work.Bottom - $work.Top
+    # Centro optico un poco mas arriba (si no, la ventana "cae" hacia la barra)
+    $x = $work.Left + [Math]::Max(0, [int](($areaW - $w) / 2))
+    $y = $work.Top + [Math]::Max(0, [int](($areaH - $h) * 0.38))
+
+    [ST2ConsoleWin]::MoveWindow($hwnd, $x, $y, $w, $h, $true) | Out-Null
+    [ST2ConsoleWin]::SetForegroundWindow($hwnd) | Out-Null
+  } catch { }
+}
+
+function Move-AccessConsoleToCenter {
+  Move-ST2ConsoleToCenter
+}
+
 function Initialize-AccessConsole {
   param(
-    [int]$WantW = 48,
-    [int]$WantH = 11
+    [int]$WantW = 58,
+    [int]$WantH = 10
   )
 
   $script:AccessConsoleWidth = $WantW
 
+  # Queda OCULTA hasta que Show-AccessScreen dibuje todo
   try {
-    # UTF-8 codepage / VT: en Windows 7 suele romper la fuente de consola.
-    if ((Get-ST2OsBuild) -ge 9600) {
-      & $env:ComSpec /c 'chcp 65001 >nul' 2>$null | Out-Null
-    }
-    & $env:ComSpec /c "mode con: cols=$WantW lines=$WantH" 2>$null | Out-Null
-  } catch { }
-
-  try {
-    [Console]::OutputEncoding = [Text.UTF8Encoding]::UTF8
-  } catch { }
-
-  try {
-    if ((Get-ST2OsBuild) -ge 10240) {
-      if (-not ('ST2ConsoleVT' -as [type])) {
-        Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public class ST2ConsoleVT {
-  [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr GetStdHandle(int nStdHandle);
-  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
-  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
-  public const int STD_OUTPUT_HANDLE = -11;
-  public const uint ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004;
-}
-'@
-      }
-      $h = [ST2ConsoleVT]::GetStdHandle([ST2ConsoleVT]::STD_OUTPUT_HANDLE)
-      [uint32]$mode = 0
-      if ([ST2ConsoleVT]::GetConsoleMode($h, [ref]$mode)) {
-        [ST2ConsoleVT]::SetConsoleMode($h, ($mode -bor [ST2ConsoleVT]::ENABLE_VIRTUAL_TERMINAL_PROCESSING)) | Out-Null
-      }
+    Initialize-ST2ConsoleWinType
+    $hwnd = [ST2ConsoleWin]::GetConsoleWindow()
+    if ($hwnd -ne [IntPtr]::Zero) {
+      [ST2ConsoleWin]::ShowWindow($hwnd, [ST2ConsoleWin]::SW_HIDE) | Out-Null
     }
   } catch { }
 
@@ -90,61 +160,20 @@ public class ST2ConsoleVT {
     $host.UI.RawUI.WindowTitle = 'ST2 - Acceso'
     $host.UI.RawUI.BackgroundColor = 'Black'
     $host.UI.RawUI.ForegroundColor = 'White'
+  } catch { }
 
-    $buf = $host.UI.RawUI.BufferSize
-    $win = $host.UI.RawUI.WindowSize
-
-    if ($win.Width -gt $WantW -or $win.Height -gt $WantH) {
-      $win.Width = [Math]::Min($WantW, $buf.Width)
-      $win.Height = [Math]::Min($WantH, $buf.Height)
-      $host.UI.RawUI.WindowSize = $win
-    }
-
-    $buf = $host.UI.RawUI.BufferSize
-    if ($buf.Width -ne $WantW -or $buf.Height -ne $WantH) {
-      $buf.Width = $WantW
-      $buf.Height = $WantH
-      $host.UI.RawUI.BufferSize = $buf
-    }
-
-    $win = $host.UI.RawUI.WindowSize
-    $win.Width = $WantW
-    $win.Height = $WantH
-    $host.UI.RawUI.WindowSize = $win
-    Clear-Host
-  } catch {
-    try {
-      [Console]::SetBufferSize($WantW, $WantH)
-      [Console]::SetWindowSize($WantW, $WantH)
-      Clear-Host
-    } catch {
-      try { Clear-Host } catch { }
-    }
-  }
-
-  try {
-    if (-not ('ST2ConsoleWin' -as [type])) {
-      Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public class ST2ConsoleWin {
-  [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
-  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
-  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+  Set-AccessConsoleSize -WantW $WantW -WantH $WantH
+  Move-ST2ConsoleToCenter
 }
-'@
-    }
 
+function Show-ST2Console {
+  try {
+    Initialize-ST2ConsoleWinType
     $hwnd = [ST2ConsoleWin]::GetConsoleWindow()
-    if ($hwnd -ne [IntPtr]::Zero) {
-      $pxW = ($WantW * 9) + 18
-      $pxH = ($WantH * 17) + 45
-      $screenW = [ST2ConsoleWin]::GetSystemMetrics(0)
-      $screenH = [ST2ConsoleWin]::GetSystemMetrics(1)
-      $x = [int](($screenW - $pxW) / 2)
-      $y = [int](($screenH - $pxH) / 2)
-      [ST2ConsoleWin]::MoveWindow($hwnd, $x, $y, $pxW, $pxH, $true) | Out-Null
-    }
+    if ($hwnd -eq [IntPtr]::Zero) { return }
+    Move-ST2ConsoleToCenter
+    [ST2ConsoleWin]::ShowWindow($hwnd, [ST2ConsoleWin]::SW_SHOW) | Out-Null
+    [ST2ConsoleWin]::SetForegroundWindow($hwnd) | Out-Null
   } catch { }
 }
 
@@ -158,59 +187,52 @@ function Show-AccessScreen {
 
   if ($Denied) {
     $body = @(
-      @{ Text = 'Suite ST2 - Soluciones Tecnologicas para Bejerman SQL'; Color = 'Cyan'; Style = 'Normal' }
-      @{ Text = ''; Color = 'White'; Style = 'Normal' }
-      @{ Text = 'Acceso denegado.'; Color = 'Red'; Style = 'Normal' }
+      @{ Text = 'Suite ST2 - Soluciones Tecnologicas para Bejerman SQL'; Color = 'Cyan' }
+      @{ Text = 'Acceso denegado.'; Color = 'Red' }
     )
   } else {
     $body = @(
-      @{ Text = 'Suite ST2 - Soluciones Tecnologicas para Bejerman SQL'; Color = 'Cyan'; Style = 'Normal' }
-      @{ Text = ''; Color = 'White'; Style = 'Normal' }
-      @{ Text = 'Acceso restringido. Ingrese la contraseña.'; Color = 'Yellow'; Style = 'Italic' }
+      @{ Text = 'Suite ST2 - Soluciones Tecnologicas para Bejerman SQL'; Color = 'Cyan' }
+      @{ Text = 'Acceso restringido. Ingrese la contrasena.'; Color = 'Yellow' }
     )
-
     for ($i = 0; $i -lt $ExtraLines.Count; $i++) {
       $color = if ($i -lt $ExtraColors.Count -and $ExtraColors[$i]) { $ExtraColors[$i] } else { 'Red' }
-      if ($body[-1].Text -ne '') { $body += @{ Text = ''; Color = 'White'; Style = 'Normal' } }
-      $body += @{ Text = $ExtraLines[$i]; Color = $color; Style = 'Normal' }
+      $body += @{ Text = $ExtraLines[$i]; Color = $color }
     }
   }
 
-  $innerW = 34
+  $cols = 58
+  $rows = 10
+  $innerW = 0
   foreach ($row in $body) {
     if ($row.Text -and $row.Text.Length -gt $innerW) { $innerW = $row.Text.Length }
   }
-  if ($PromptForKey) {
-    $keyLabel = 'Clave:'
-    if (($keyLabel.Length + 2) -gt $innerW) { $innerW = $keyLabel.Length + 2 }
-  }
-
+  if ($innerW -lt 40) { $innerW = 40 }
+  if ($innerW -gt ($cols - 4)) { $innerW = $cols - 4 }
   $frameW = $innerW + 2
-  $cols = $frameW + 4
-  $rows = $body.Count + $(if ($PromptForKey) { 2 } else { 0 }) + 3
-  Initialize-AccessConsole -WantW $cols -WantH $rows
+
+  $firstShow = -not $script:AccessConsoleReady
+  if ($firstShow) {
+    Initialize-AccessConsole -WantW $cols -WantH $rows
+    $script:AccessConsoleReady = $true
+  }
 
   $left = [Math]::Max(1, [int](($cols - $frameW) / 2))
   $pad = ' ' * $left
   $rule = $pad + ('=' * $frameW)
   $soft = $pad + ('-' * $frameW)
 
-  try { Clear-Host } catch { }
-  Write-Host ''
+  # Dibujar oculto la primera vez (evita pantallazos vacios)
+  try {
+    Clear-Host
+    $host.UI.RawUI.CursorPosition = @{ X = 0; Y = 0 }
+  } catch { }
+
   Write-Host $rule -ForegroundColor DarkCyan
   Write-Host ''
-
   foreach ($row in $body) {
-    if ([string]::IsNullOrEmpty($row.Text)) {
-      Write-Host ''
-      continue
-    }
     $linePad = $left + [Math]::Max(0, [int](($frameW - $row.Text.Length) / 2))
-    $line = (' ' * $linePad) + $row.Text
-    if ($row.Style -eq 'Italic' -and (Get-ST2OsBuild) -ge 10240) {
-      $line = (' ' * $linePad) + ([char]27 + '[3m' + $row.Text + [char]27 + '[0m')
-    }
-    Write-Host $line -ForegroundColor $row.Color
+    Write-Host ((' ' * $linePad) + $row.Text) -ForegroundColor $row.Color
   }
 
   if ($PromptForKey) {
@@ -219,11 +241,13 @@ function Show-AccessScreen {
     $label = 'Clave: '
     $linePad = $left + [Math]::Max(0, [int](($frameW - $label.Length) / 2))
     Write-Host -NoNewline ((' ' * $linePad) + $label)
+    if ($firstShow) { Show-ST2Console }
     return Read-Host -AsSecureString
   }
 
   Write-Host ''
   Write-Host $rule -ForegroundColor DarkCyan
+  if ($firstShow) { Show-ST2Console }
   return $null
 }
 
@@ -239,7 +263,12 @@ function Test-ST2Password {
   }
 
   $bytes = [Text.Encoding]::UTF8.GetBytes($plain)
-  $hash = [System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $hash = $sha.ComputeHash($bytes)
+  } finally {
+    $sha.Dispose()
+  }
   $hex = -join ($hash | ForEach-Object { $_.ToString('x2') })
   return ($hex -ceq $expectedHash)
 }
@@ -248,6 +277,9 @@ function Request-ST2Access {
   param([int]$MaxAttempts = 3)
 
   if ($env:ST2_AUTH_OK -eq '1') { return }
+
+  # Precargar Win32 oculto (evita delay/flash en el primer Show)
+  try { Initialize-ST2ConsoleWinType } catch { }
 
   for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
     $extra = @()
@@ -279,6 +311,7 @@ function Test-IsAdministrator {
 
 function Request-Elevation {
   if (Test-IsAdministrator) { return }
+
   $target = $null
   if ($script:ST2Self -and (Test-Path -LiteralPath $script:ST2Self)) { $target = $script:ST2Self }
   if (-not $target) {
@@ -290,40 +323,68 @@ function Request-Elevation {
   if (-not $target) {
     try { if ($MyInvocation.MyCommand.Path) { $target = $MyInvocation.MyCommand.Path } } catch { }
   }
+  if (-not $target -and $env:ST2SELF) {
+    if (Test-Path -LiteralPath $env:ST2SELF) { $target = $env:ST2SELF }
+  }
   if (-not $target) {
     Write-Host 'No se pudo re-lanzar como administrador. Ejecute este archivo como admin.'
-    Read-Host 'ENTER'
+    try { Read-Host 'ENTER' | Out-Null } catch { }
     exit 1
   }
+
   $escaped = $target.Replace("'", "''")
-  $cmd = "`$env:ST2_AUTH_OK='1'; `$script:ST2Self='$escaped'; Invoke-Expression ([System.IO.File]::ReadAllText('$escaped',[System.Text.Encoding]::UTF8))"
+  $boot = @"
+`$env:ST2_AUTH_OK = '1'
+`$script:ST2Self = '$escaped'
+Invoke-Expression ([System.IO.File]::ReadAllText(`$script:ST2Self, [System.Text.Encoding]::UTF8))
+"@
+  $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($boot))
   $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
   if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
+
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $psExe
-  $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NoLogo -Command `"$cmd`""
+  $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NoLogo -WindowStyle Hidden -EncodedCommand $enc"
   $psi.UseShellExecute = $true
   $psi.Verb = 'runas'
-  try { [Diagnostics.Process]::Start($psi) | Out-Null } catch {
+  try {
+    [Diagnostics.Process]::Start($psi) | Out-Null
+  } catch {
     Write-Host 'Elevacion cancelada o fallida.'
-    Read-Host 'ENTER'
+    try { Read-Host 'ENTER' | Out-Null } catch { }
     exit 1
   }
   exit 0
 }
 
 function Initialize-Console {
+  # Transicion acceso -> principal: ocultar, agrandar, centrar y recien ahi mostrar
+  $hwnd = [IntPtr]::Zero
+  try {
+    Initialize-ST2ConsoleWinType
+    $hwnd = [ST2ConsoleWin]::GetConsoleWindow()
+    if ($hwnd -ne [IntPtr]::Zero) {
+      [ST2ConsoleWin]::ShowWindow($hwnd, [ST2ConsoleWin]::SW_HIDE) | Out-Null
+    }
+  } catch { }
+
   try {
     $host.UI.RawUI.WindowTitle = ("Soluciones Tecnologicas Bejerman - PowerShell v{0}" -f $script:ST2Version)
     $host.UI.RawUI.BackgroundColor = 'Black'
     $host.UI.RawUI.ForegroundColor = 'White'
-    Clear-Host
 
-    # Ancho para el logo ASCII completo (~112 cols). Buffer un poco mas ancho.
-    $buf = $host.UI.RawUI.BufferSize
-    $win = $host.UI.RawUI.WindowSize
     $wantW = 118
     $wantH = 32
+    $buf = $host.UI.RawUI.BufferSize
+    $win = $host.UI.RawUI.WindowSize
+
+    # Primero achicar ventana si hace falta, despues subir buffer, despues ventana final
+    if ($win.Width -gt $wantW -or $win.Height -gt $wantH) {
+      $win.Width = [Math]::Min($wantW, [Math]::Max(1, $buf.Width))
+      $win.Height = [Math]::Min($wantH, [Math]::Max(1, $buf.Height))
+      $host.UI.RawUI.WindowSize = $win
+      $buf = $host.UI.RawUI.BufferSize
+    }
 
     if ($buf.Width -lt $wantW) {
       $buf.Width = $wantW
@@ -336,17 +397,30 @@ function Initialize-Console {
       $buf = $host.UI.RawUI.BufferSize
     }
 
+    $win = $host.UI.RawUI.WindowSize
     $win.Width = [Math]::Min($wantW, $buf.Width)
     $win.Height = [Math]::Min($wantH, $buf.Height)
     $host.UI.RawUI.WindowSize = $win
-  } catch {
-    # Consola embebida / restringida: ignorar
-  }
+  } catch { }
+
+  Move-ST2ConsoleToCenter
+
+  try {
+    if ($hwnd -eq [IntPtr]::Zero) {
+      Initialize-ST2ConsoleWinType
+      $hwnd = [ST2ConsoleWin]::GetConsoleWindow()
+    }
+    if ($hwnd -ne [IntPtr]::Zero) {
+      [ST2ConsoleWin]::ShowWindow($hwnd, [ST2ConsoleWin]::SW_SHOW) | Out-Null
+      [ST2ConsoleWin]::SetForegroundWindow($hwnd) | Out-Null
+    }
+  } catch { }
 }
 #endregion
 
 #region Datos compartidos
-$script:ST2Version = '2026.09.03b'
+$script:ST2Version = '2026.09.23e'
+$script:AccessConsoleReady = $false
 $script:MenuPad = '  '
 $script:RutaSB = $null
 $script:TerminalUser = "Terminal: $env:USERNAME"
@@ -1080,6 +1154,7 @@ function Fit-ConsoleToContent {
       $ui.WindowSize = $win
     }
   } catch { }
+  Move-ST2ConsoleToCenter
 }
 
 function Expand-ConsoleForWork {
@@ -1099,6 +1174,7 @@ function Expand-ConsoleForWork {
     if ($w -lt 80) { $win.Width = [Math]::Min(90, $buf.Width) }
     $ui.WindowSize = $win
   } catch { }
+  Move-ST2ConsoleToCenter
 }
 
 function Write-BannerAscii {
@@ -1825,10 +1901,11 @@ function Show-HerramientasMenu {
       '2 - Comparar fechas entre UPDATES & Local'
       '3 - Buscar archivos renombrados'
       '4 - Quitar compatibilidad a ejecutables'
-      '5 - Lentitud Talonarios de RDP'
-      '6 - Lentitud al Emitir/Imprimir en RDP'
-      '7 - Inventario fechas y versiones (LOCAL)'
-      '8 - Menu Principal'
+      '5 - Mostrar Unidades de RED en Bejerman'
+      '6 - Lentitud Talonarios de RDP'
+      '7 - Lentitud al Emitir/Imprimir en RDP'
+      '8 - Inventario fechas y versiones (LOCAL)'
+      '9 - Menu Principal'
     )
     $menu = Read-MenuOption
     switch ($menu) {
@@ -1836,10 +1913,11 @@ function Show-HerramientasMenu {
       '2' { Invoke-CompararUpdatesFechas; Ask-ExitOrContinue }
       '3' { Invoke-BuscarRenombrados; Ask-ExitOrContinue }
       '4' { Invoke-QuitarCompatibilidad; Ask-ExitOrContinue }
-      '5' { Invoke-FixLentitudTalonariosRdp; Ask-ExitOrContinue }
-      '6' { Invoke-FixLentitudImpresionTerminalServer; Ask-ExitOrContinue }
-      '7' { Invoke-ExportarInventarioLocal; Ask-ExitOrContinue }
-      '8' { return }
+      '5' { Invoke-MostrarUnidadesRed; Ask-ExitOrContinue }
+      '6' { Invoke-FixLentitudTalonariosRdp; Ask-ExitOrContinue }
+      '7' { Invoke-FixLentitudImpresionTerminalServer; Ask-ExitOrContinue }
+      '8' { Invoke-ExportarInventarioLocal; Ask-ExitOrContinue }
+      '9' { return }
       default { continue }
     }
   }
@@ -3097,6 +3175,64 @@ function Get-TargetUserRegistryRoot {
   }
 
   return [pscustomobject]@{ Root = 'HKCU:'; Account = ('{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME); Sid = 'HKCU' }
+}
+
+function Invoke-MostrarUnidadesRed {
+  Clear-Host
+  Expand-ConsoleForWork
+  Write-RoutineHeader -Title 'MOSTRAR UNIDADES DE RED'
+  Write-Host 'Se va a configurar en el registro (HKLM):' -ForegroundColor DarkGray
+  Write-Host '  SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ForegroundColor DarkGray
+  Write-Host '  EnableLinkedConnections = 1 (DWORD)' -ForegroundColor DarkGray
+  Write-Host ''
+  Write-Host 'Esto permite ver las unidades de red mapeadas tambien' -ForegroundColor DarkGray
+  Write-Host 'cuando un proceso corre como administrador (UAC).' -ForegroundColor DarkGray
+  Write-Host ''
+
+  if (-not (Ask-YesNo 'Aplicar este cambio?')) {
+    Write-Host 'Operacion cancelada.' -ForegroundColor Yellow
+    return
+  }
+
+  Reset-StepCounters
+  Write-Host '[1/1] Aplicando EnableLinkedConnections...' -ForegroundColor White
+  $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+  try {
+    if (-not (Test-Path -LiteralPath $key)) {
+      $null = New-Item -Path $key -Force
+    }
+
+    $current = $null
+    try {
+      $current = (Get-ItemProperty -LiteralPath $key -Name 'EnableLinkedConnections' -ErrorAction Stop).EnableLinkedConnections
+    } catch { }
+
+    if ($current -eq 1) {
+      Complete-Step -Status OK -Message 'EnableLinkedConnections ya estaba en 1.' -Detail 'sin cambios'
+    } else {
+      Set-ItemProperty -LiteralPath $key -Name 'EnableLinkedConnections' -Value 1 -Type DWord -Force
+      $check = (Get-ItemProperty -LiteralPath $key -Name 'EnableLinkedConnections' -ErrorAction Stop).EnableLinkedConnections
+      if ($check -eq 1) {
+        Complete-Step -Status OK -Message 'EnableLinkedConnections configurado en 1.' -Detail ("antes={0}" -f $(if ($null -eq $current) { 'ausente' } else { $current }))
+      } else {
+        Complete-Step -Status ERROR -Message 'No se pudo verificar el valor escrito.'
+      }
+    }
+  } catch {
+    Complete-Step -Status ERROR -Message 'No se pudo escribir en el registro.' -Detail $_.Exception.Message
+  }
+
+  Write-Host ''
+  Write-Host '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!' -ForegroundColor Yellow
+  Write-Host '  IMPORTANTE' -ForegroundColor Yellow
+  Write-Host '  Luego de ejecutar el proceso, hay que' -ForegroundColor Yellow
+  Write-Host '  reiniciar el equipo para que tome el cambio.' -ForegroundColor Yellow
+  Write-Host '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!' -ForegroundColor Yellow
+  Write-Host ''
+
+  Write-RoutineFooter -Title 'MOSTRAR UNIDADES DE RED COMPLETADO'
+  Show-RoutineSummary -Title 'Mostrar Unidades de RED en Bejerman' `
+    -Description 'Setea EnableLinkedConnections=1 en Policies\System (HKLM). Requiere reiniciar el equipo.'
 }
 
 function Invoke-FixLentitudTalonariosRdp {

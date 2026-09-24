@@ -45,3 +45,4 @@ Si cambiás `ST2.ps1`, copiá el cuerpo al `.bat` (dejá la cabecera `@echo off`
 
 - [ST2 WEB](https://github.com/SoyTolei/ST2-WEB) — portal del agente
 - [ST2 Herramientas SQL](https://github.com/SoyTolei/ST2-Herramientas-SQL) — backup, restore y profiler
+- [ST2 Chile](https://github.com/SoyTolei/ST2-Chile) — backups LpContab / LpRemu
