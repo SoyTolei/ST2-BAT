@@ -1,12 +1,19 @@
-# Empaquetados locales
+# Paquetes / copias comprimidas
 *.7z
 *.zip
 
-# IDE
-.vs/
-.vscode/
-*.user
+# Salidas de ST2 si se ejecuta desde esta carpeta
+ST2_*.log
+ST2_informe_*.txt
+ST2_respaldo_*.reg
+ST2_INVENTARIO_LOCAL_*.txt
 
-# OS
+# Editor / sistema
+.vscode/
+.claude/
 Thumbs.db
-Desktop.ini
+desktop.ini
+
+# Compilados y entregables locales
+publish/
+*.exe

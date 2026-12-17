@@ -318,8 +318,136 @@ function Test-IsAdministrator {
   return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Test-ST2Win32Helper {
+  # El helper Win32 (Add-Type) maneja mostrar/ocultar/centrar. Si no compila (modo restringido, antivirus),
+  # la ventana oculta no se podria mostrar nunca: mejor avisar que quedar colgado invisible.
+  try {
+    Initialize-ST2ConsoleWinType
+    return [bool]('ST2ConsoleWin' -as [type])
+  } catch {
+    return $false
+  }
+}
+
+function Show-ST2Fatal {
+  # Error de arranque (ventana oculta): mostrar la consola y el mensaje; si no se puede, MessageBox.
+  param([string]$Message)
+  $shown = $false
+  try {
+    if (Test-ST2Win32Helper) {
+      $hwnd = [ST2ConsoleWin]::GetConsoleWindow()
+      if ($hwnd -ne [IntPtr]::Zero) {
+        [void][ST2ConsoleWin]::ShowWindow($hwnd, [ST2ConsoleWin]::SW_SHOW)
+        $shown = $true
+      }
+    }
+  } catch { }
+  if ($shown) {
+    Write-Host ''
+    Write-Host ('ST2: ' + $Message) -ForegroundColor Red
+    Write-Host ''
+    try { Read-Host 'ENTER para cerrar' | Out-Null } catch { }
+  } else {
+    try {
+      Add-Type -AssemblyName System.Windows.Forms
+      [void][System.Windows.Forms.MessageBox]::Show($Message, 'ST2')
+    } catch { }
+  }
+}
+
+function Test-ST2UseConhost {
+  # WT_SESSION = hay Windows Terminal. Como terminal predeterminada rompe ocultar/mover/centrar la ventana.
+  # Solo en ese caso se usa conhost clasico; en el resto de los SO no cambia nada.
+  if (-not $env:WT_SESSION) { return $false }
+  return (Test-Path -LiteralPath (Join-Path (Get-ST2WinDir) 'System32\conhost.exe'))
+}
+
+function New-ST2EncodedBoot {
+  # Comando (-EncodedCommand) que lee el script y lo ejecuta.
+  # IMPORTANTE: solo la CARGA va dentro de try/catch. Un try/catch alrededor de la ejecucion abortaria
+  # toda la sesion ante cualquier error de una rutina (hoy esos errores se muestran y se sigue).
+  param(
+    [Parameter(Mandatory)][string]$Self,
+    [string]$Run = '',
+    [bool]$DeleteRun = $false,
+    [string[]]$EnvSet = @(),
+    [int]$Depth = 0
+  )
+  if (-not $Run) { $Run = $Self }
+  $envLines = ''
+  foreach ($n in $EnvSet) { $envLines += ('  $env:{0} = ''1''{1}' -f $n, [Environment]::NewLine) }
+  # Profundidad de relanzamientos (conhost / elevacion): corta cualquier bucle (ver Test-ST2RelaunchLoop)
+  $envLines += ('  $env:ST2_DEPTH = ''{0}''{1}' -f $Depth, [Environment]::NewLine)
+
+  $tpl = @'
+try {
+__ENV__  $script:ST2Self = '__SELF__'
+  $txt = [System.IO.File]::ReadAllText('__RUN__', [System.Text.Encoding]::UTF8)
+  if ('__DEL__' -eq '1') { try { Remove-Item -LiteralPath '__RUN__' -Force } catch { } }
+} catch {
+  try {
+    Add-Type -Name W -Namespace ST2Boot -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);'
+    [void][ST2Boot.W]::ShowWindow([ST2Boot.W]::GetConsoleWindow(), 5)
+  } catch { }
+  Write-Host ''
+  Write-Host ('ST2: no se pudo iniciar: ' + $_.Exception.Message) -ForegroundColor Red
+  try { Read-Host 'ENTER' | Out-Null } catch { }
+  exit 1
+}
+Invoke-Expression $txt
+'@
+  $boot = $tpl.Replace('__ENV__', $envLines).Replace('__SELF__', $Self.Replace("'", "''")).Replace('__RUN__', $Run.Replace("'", "''")).Replace('__DEL__', $(if ($DeleteRun) { '1' } else { '0' }))
+  return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($boot))
+}
+
+function Get-ST2RelaunchDepth {
+  $d = 0
+  try { $d = [int]$env:ST2_DEPTH } catch { $d = 0 }
+  return $d
+}
+
+function Test-ST2RelaunchLoop {
+  # Camino normal: BAT (0) -> conhost (1) -> elevado (2). Si se llega a 3 o mas, hay un bucle de relanzamientos
+  # (por ejemplo el proceso elevado no queda como administrador y vuelve a relanzarse sin parar).
+  return ((Get-ST2RelaunchDepth) -ge 3)
+}
+
+function Restart-ST2InConhost {
+  # Si corre dentro de Windows Terminal, relanzar en conhost clasico (una sola vez). Ante cualquier duda, seguir como esta.
+  if ($env:ST2_CONHOST -eq '1') { return }
+  if (-not (Test-ST2UseConhost)) { return }
+  if (-not $script:ST2Self -or -not (Test-Path -LiteralPath $script:ST2Self)) { return }
+  $psExe = Join-Path $PSHOME 'powershell.exe'
+  if (-not (Test-Path -LiteralPath $psExe)) { return }
+  try {
+    $enc = New-ST2EncodedBoot -Self $script:ST2Self -EnvSet @('ST2_CONHOST') -Depth ((Get-ST2RelaunchDepth) + 1)
+    $conhost = Join-Path (Get-ST2WinDir) 'System32\conhost.exe'
+    $conArgs = '"{0}" -NoProfile -ExecutionPolicy Bypass -NoLogo -WindowStyle Hidden -EncodedCommand {1}' -f $psExe, $enc
+    Start-Process -FilePath $conhost -ArgumentList $conArgs -WindowStyle Hidden -ErrorAction Stop | Out-Null
+  } catch {
+    return
+  }
+  exit 0
+}
+
+function Get-ST2StartupInfo {
+  # Datos cortos para diagnostico en mensajes de error de arranque (una linea)
+  $u = '?'
+  $adm = '?'
+  try { $u = [Security.Principal.WindowsIdentity]::GetCurrent().Name } catch { }
+  try { $adm = Test-IsAdministrator } catch { }
+  $wt = if ($env:WT_SESSION) { 'si' } else { 'no' }
+  return ('[usuario={0} admin={1} profundidad={2} WT={3} version={4}]' -f $u, $adm, (Get-ST2RelaunchDepth), $wt, $script:ST2Version)
+}
+
 function Request-Elevation {
   if (Test-IsAdministrator) { return }
+
+  # Este proceso YA es el relanzado con elevacion y aun asi no es administrador: relanzar de nuevo solo
+  # repetiria el UAC sin fin. Frenar y mostrar el motivo.
+  if ($env:ST2_ELEV -eq '1') {
+    throw ('El proceso relanzado no obtuvo permisos de administrador. Ejecute ST2-PS.bat con clic derecho > Ejecutar como administrador, con un usuario administrador. ' + (Get-ST2StartupInfo))
+  }
 
   $target = $null
   if ($script:ST2Self -and (Test-Path -LiteralPath $script:ST2Self)) { $target = $script:ST2Self }
@@ -341,24 +469,38 @@ function Request-Elevation {
     exit 1
   }
 
-  $escaped = $target.Replace("'", "''")
-  $boot = @"
-`$env:ST2_AUTH_OK = '1'
-`$script:ST2Self = '$escaped'
-Invoke-Expression ([System.IO.File]::ReadAllText(`$script:ST2Self, [System.Text.Encoding]::UTF8))
-"@
-  $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($boot))
+  # Copia temporal: si el BAT esta en unidad mapeada/UNC, el proceso elevado no la ve (UAC separa las unidades)
+  $runCopy = $null
+  try {
+    $tmpDir = Join-Path $env:TEMP 'ST2'
+    if (-not (Test-Path -LiteralPath $tmpDir)) { $null = New-Item -ItemType Directory -Path $tmpDir -Force }
+    $runCopy = Join-Path $tmpDir ('ST2_elev_{0}.tmp' -f $PID)
+    Copy-Item -LiteralPath $target -Destination $runCopy -Force -ErrorAction Stop
+  } catch {
+    $runCopy = $null
+  }
+  $runPath = if ($runCopy) { $runCopy } else { $target }
+
+  $enc = New-ST2EncodedBoot -Self $target -Run $runPath -DeleteRun ([bool]$runCopy) -EnvSet @('ST2_AUTH_OK', 'ST2_CONHOST', 'ST2_ELEV') -Depth ((Get-ST2RelaunchDepth) + 1)
   $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
   if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
+  $psArgs = "-NoProfile -ExecutionPolicy Bypass -NoLogo -WindowStyle Hidden -EncodedCommand $enc"
 
   $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = $psExe
-  $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -NoLogo -WindowStyle Hidden -EncodedCommand $enc"
+  if (Test-ST2UseConhost) {
+    # Windows Terminal como terminal predeterminada: elevar dentro de conhost clasico
+    $psi.FileName = (Join-Path (Get-ST2WinDir) 'System32\conhost.exe')
+    $psi.Arguments = ('"{0}" {1}' -f $psExe, $psArgs)
+  } else {
+    $psi.FileName = $psExe
+    $psi.Arguments = $psArgs
+  }
   $psi.UseShellExecute = $true
   $psi.Verb = 'runas'
   try {
     [Diagnostics.Process]::Start($psi) | Out-Null
   } catch {
+    if ($runCopy) { try { Remove-Item -LiteralPath $runCopy -Force -ErrorAction SilentlyContinue } catch { } }
     Write-Host 'Elevacion cancelada o fallida.'
     try { Read-Host 'ENTER' | Out-Null } catch { }
     exit 1
@@ -428,8 +570,9 @@ function Initialize-Console {
 #endregion
 
 #region Datos compartidos
-$script:ST2Version = '2026.09.23e'
+$script:ST2Version = '2026.12.16a'
 $script:AccessConsoleReady = $false
+$script:RutaSBOrigen = ''
 $script:MenuPad = '  '
 $script:RutaSB = $null
 $script:TerminalUser = "Terminal: $env:USERNAME"
@@ -658,6 +801,24 @@ function Initialize-ST2Log {
   $null = Update-SessionReportFile
 }
 
+function Write-ST2Environment {
+  # Una linea en el LOG de sesion (no va al informe ni crea archivos): datos del entorno para diagnosticar campo.
+  $os = ''
+  try { $os = [string](Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).Caption } catch {
+    try { $os = [string](Get-WmiObject -Class Win32_OperatingSystem -ErrorAction Stop).Caption } catch { }
+  }
+  $build = Get-ST2OsBuild
+  $clr = ''
+  try { $clr = [string]$PSVersionTable.CLRVersion } catch { }
+  $procBits = if ([IntPtr]::Size -eq 8) { '64' } else { '32' }
+  $osBits = if ($env:PROCESSOR_ARCHITEW6432 -or ($env:PROCESSOR_ARCHITECTURE -match '64')) { '64' } else { '32' }
+  $hostKind = if ($env:WT_SESSION) { 'WindowsTerminal' } else { 'conhost' }
+  $lang = ''
+  try { $lang = [string]$ExecutionContext.SessionState.LanguageMode } catch { }
+  Write-ST2Log ("ENV os='{0}' build={1} ps={2} clr={3} proceso={4}bit so={5}bit host={6} conhost_relanzado={7} langmode={8}" -f `
+      $os, $build, $PSVersionTable.PSVersion, $clr, $procBits, $osBits, $hostKind, ($env:ST2_CONHOST -eq '1'), $lang)
+}
+
 function Write-ST2Log {
   param(
     [Parameter(Mandatory)][string]$Message,
@@ -708,6 +869,9 @@ function Get-FriendlyCountsText {
     nocom           = 'No registrables'
     skip            = 'Omitidos'
     eliminadas      = 'Impresoras eliminadas'
+    compat_eliminadas = 'Entradas RUNASADMIN eliminadas'
+    revisadas       = 'Entradas revisadas'
+    finalizados     = 'Procesos finalizados'
     analizados      = 'Analizados'
     coincidencias   = 'Coincidencias'
     scanned         = 'Archivos analizados'
@@ -719,6 +883,7 @@ function Get-FriendlyCountsText {
     archivos        = 'Archivos'
     carpetas        = 'Carpetas'
     con_version     = 'Con version'
+    no_carga        = 'No cargan (dependencias?)'
   }
   $lines = New-Object System.Collections.Generic.List[string]
   try {
@@ -926,11 +1091,57 @@ function Get-SuspiciousReason {
 
 function Get-RegSvrClass {
   param([int]$Code)
-  # 0 = registrado OK
-  # cualquier otro = no registrable / esperado (BAT viejo lo ignoraba en silencio)
-  # code 3/4/5 tipicos: OleInit, LoadLibrary, sin DllRegisterServer
-  if ($Code -eq 0) { return 'OK' }
-  return 'NOCOM'
+  # regsvr32: 0 OK | 1 args | 2 OleInitialize | 3 LoadLibrary fallo | 4 sin DllRegisterServer | 5 DllRegisterServer fallo
+  # 4 = no es COM (esperado, no es error). 3 = no carga (dependencia faltante / bitness): observacion.
+  switch ($Code) {
+    0 { return 'OK' }
+    4 { return 'NOCOM' }
+    3 { return 'LOADFAIL' }
+    default { return 'ERROR' }
+  }
+}
+
+function ConvertTo-RegExePath {
+  # Ruta de proveedor PowerShell -> ruta para reg.exe (HKLM\..., HKCU\..., HKU\...)
+  param([Parameter(Mandatory)][string]$PsPath)
+  $p = $PsPath
+  $p = $p -replace '^(?i)Registry::HKEY_USERS\\', 'HKU\'
+  $p = $p -replace '^(?i)Registry::HKEY_LOCAL_MACHINE\\', 'HKLM\'
+  $p = $p -replace '^(?i)HKCU:\\?', 'HKCU\'
+  $p = $p -replace '^(?i)HKLM:\\?', 'HKLM\'
+  return $p.TrimEnd('\')
+}
+
+function Backup-ST2RegKeys {
+  # Exporta claves a .reg en la carpeta ST2 (TEMP) antes de modificarlas. Devuelve los archivos creados.
+  param(
+    [Parameter(Mandatory)][string]$Tag,
+    [string[]]$Keys = @()
+  )
+  $saved = New-Object System.Collections.Generic.List[string]
+  if (-not $script:LogDir) { return @() }
+  $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+  $i = 0
+  foreach ($k in $Keys) {
+    $i++
+    $file = Join-Path $script:LogDir ('ST2_respaldo_{0}_{1}_{2}.reg' -f $Tag, $stamp, $i)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      & reg.exe export $k $file /y 2>&1 | Out-Null
+      if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $file)) {
+        $saved.Add($file)
+        Write-ST2Log ("Respaldo reg OK: {0} -> {1}" -f $k, $file) 'INFO'
+      } else {
+        Write-ST2Log ("Respaldo reg omitido (clave ausente?): {0}" -f $k) 'INFO'
+      }
+    } catch {
+      Write-ST2Log ("Respaldo reg fallo: {0} :: {1}" -f $k, $_.Exception.Message) 'OBS'
+    } finally {
+      $ErrorActionPreference = $prev
+    }
+  }
+  return @($saved)
 }
 
 function Write-SimpleProgress {
@@ -1005,7 +1216,7 @@ function Show-RoutineSummary {
   $result = 'OK={0} OBS={1} ERROR={2}' -f $script:StepOk, $script:StepObs, $script:StepErr
   Add-SessionAction -Title $Title -Description $Description -Result $result -Counts $Counts -FailList $FailList -SkipList $SkipList
   Write-Host ''
-  Write-Host '  >> Procesos de la sesion actualizados.' -ForegroundColor Cyan
+  Write-Host '  >> Informe de la sesion actualizado.' -ForegroundColor Cyan
   Write-Host '     Ver detalle: menu principal > 4 (informe de sesion).' -ForegroundColor DarkGray
   $showPath = $script:ReportPathStable
   if (-not $showPath) { $showPath = $script:ReportPath }
@@ -1048,8 +1259,10 @@ function Invoke-RegisterFiles {
   $nocom = 0
   $err = 0
   $skip = 0
+  $load = 0
   $failList = New-Object System.Collections.Generic.List[string]
   $skipList = New-Object System.Collections.Generic.List[string]
+  $loadList = New-Object System.Collections.Generic.List[string]
   $total = $Files.Count
   $i = 0
   foreach ($f in $Files) {
@@ -1069,6 +1282,11 @@ function Invoke-RegisterFiles {
         $nocom++
         Write-ST2Log ("{0} no-COM (esperado, no se registra): {1} code={2}" -f $Context, $f.Name, $code) 'INFO'
       }
+      'LOADFAIL' {
+        $load++
+        $loadList.Add(('{0} (no carga, code={1})' -f $f.Name, $code))
+        Write-ST2Log ("{0} no carga (dependencia faltante o bitness): {1} code={2}" -f $Context, $f.Name, $code) 'OBS'
+      }
       default {
         $err++
         $failList.Add(('{0} (code={1})' -f $f.Name, $code))
@@ -1081,8 +1299,10 @@ function Invoke-RegisterFiles {
     NoCom    = $nocom
     Err      = $err
     Skip     = $skip
+    Load     = $load
     FailList = @($failList)
     SkipList = @($skipList)
+    LoadList = @($loadList)
     Total    = $total
   }
 }
@@ -1138,6 +1358,18 @@ function Write-RoutineFooter {
   Write-Host '===============================================' -ForegroundColor DarkCyan
   Write-Host ('   {0}' -f $Title) -ForegroundColor White
   Write-Host '===============================================' -ForegroundColor DarkCyan
+}
+
+function Write-NoticeBox {
+  # Aviso destacado (reinicio, cerrar sesion, etc.): mismo ancho que los encabezados de rutina
+  param([Parameter(Mandatory)][string[]]$Lines)
+  $rule = ('-' * 47)
+  Write-Host ''
+  Write-Host $rule -ForegroundColor Yellow
+  Write-Host '  IMPORTANTE' -ForegroundColor Yellow
+  foreach ($l in $Lines) { Write-Host ('  {0}' -f $l) -ForegroundColor Gray }
+  Write-Host $rule -ForegroundColor Yellow
+  Write-Host ''
 }
 
 function Fit-ConsoleToContent {
@@ -1392,17 +1624,149 @@ function Get-RegAsmPath {
   return $null
 }
 
-function Get-EflexWebDir {
-  $candidates = @(
-    (Join-Path $script:RutaSB 'EflexWeb')
-    (Join-Path $script:RutaSB 'Eflexweb')
-    'C:\Program Files (x86)\SistemasBejermanSQL\EflexWeb'
-    'C:\Program Files (x86)\SistemasBejermanSQL\Eflexweb'
-  )
-  foreach ($c in $candidates) {
-    if ($c -and (Test-Path -LiteralPath $c)) { return $c }
+function Get-EflexWebInfo {
+  # Elige la carpeta EflexWeb con mas DLL esperadas. No asume Program Files (x86):
+  # prioriza la ruta del sistema (Ruta a las DLL) y, ante empate, la primera candidata.
+  $expected = @()
+  foreach ($t in (@($script:TlbPrincipal) + @($script:TlbComplementarias))) { $expected += [string]$t.Dll }
+
+  $cands = New-Object System.Collections.Generic.List[string]
+
+  # 1) Pista del registro Bejerman (cualquier propiedad que mencione eflex)
+  $regHint = $null
+  try { $regHint = Get-BejermanRegValue -PreferredName 'Ruta EflexWeb' -NameHints @('(?i)eflex') } catch { }
+  if ($regHint) {
+    $h = ([string]$regHint).Trim().Trim('"').TrimEnd('\')
+    if ($h) { $cands.Add($h) }
   }
-  return $null
+
+  # 2) Ruta del sistema y su carpeta padre
+  $bases = New-Object System.Collections.Generic.List[string]
+  if ($script:RutaSB) {
+    $bases.Add($script:RutaSB)
+    $par = $null
+    try { $par = Split-Path -Path $script:RutaSB -Parent } catch { }
+    if ($par) { $bases.Add($par) }
+  }
+  foreach ($b in $bases) {
+    foreach ($n in @('EflexWeb', 'Eflexweb')) { $cands.Add((Join-Path $b $n)) }
+  }
+
+  # 3) Ubicaciones tipicas (Program Files, Program Files (x86), raiz de cada disco fijo)
+  $roots = New-Object System.Collections.Generic.List[string]
+  foreach ($pf in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+    if ($pf) { $roots.Add((Join-Path $pf 'SistemasBejermanSQL')) }
+  }
+  try {
+    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+      if ($d.DriveType -eq 'Fixed') {
+        $roots.Add((Join-Path $d.Name 'SistemasBejermanSQL'))
+        $roots.Add((Join-Path $d.Name 'Program Files\SistemasBejermanSQL'))
+        $roots.Add((Join-Path $d.Name 'Program Files (x86)\SistemasBejermanSQL'))
+      }
+    }
+  } catch { }
+  foreach ($r in $roots) {
+    foreach ($n in @('EflexWeb', 'Eflexweb')) { $cands.Add((Join-Path $r $n)) }
+  }
+
+  $seen = @{}
+  $infos = New-Object System.Collections.Generic.List[object]
+  foreach ($c in $cands) {
+    if ([string]::IsNullOrWhiteSpace($c)) { continue }
+    if ($seen.ContainsKey($c)) { continue }
+    $seen[$c] = $true
+    if (-not (Test-Path -LiteralPath $c -PathType Container -ErrorAction SilentlyContinue)) { continue }
+    $score = 0
+    foreach ($e in $expected) {
+      if (Test-Path -LiteralPath (Join-Path $c $e) -ErrorAction SilentlyContinue) { $score++ }
+    }
+    $infos.Add([pscustomobject]@{ Dir = $c; Score = $score })
+    Write-ST2Log ("EflexWeb candidata: {0} dll_esperadas={1}/{2}" -f $c, $score, $expected.Count)
+  }
+
+  if ($infos.Count -eq 0) {
+    Write-ST2Log 'EflexWeb: no se encontro ninguna carpeta candidata' 'ERROR'
+    return [pscustomobject]@{ Dir = $null; Score = 0; Total = $expected.Count; Others = @() }
+  }
+
+  $best = $null
+  foreach ($i in $infos) {
+    if ($null -eq $best -or $i.Score -gt $best.Score) { $best = $i }
+  }
+  $others = @()
+  foreach ($i in $infos) {
+    if ($i.Score -gt 0 -and $i.Dir -ne $best.Dir) { $others += $i.Dir }
+  }
+  Write-ST2Log ("EflexWeb elegida: {0} ({1}/{2}); otras con DLL: {3}" -f $best.Dir, $best.Score, $expected.Count, ($others -join ' ; '))
+  return [pscustomobject]@{ Dir = $best.Dir; Score = $best.Score; Total = $expected.Count; Others = @($others) }
+}
+
+function Get-EflexWebDir {
+  $info = Get-EflexWebInfo
+  return $info.Dir
+}
+
+function Find-ST2StaleCodeBase {
+  # Registros COM (InprocServer32\CodeBase, vistas 32 y 64 bits) de estas DLL que apuntan a OTRA carpeta.
+  param(
+    [string[]]$DllNames = @(),
+    [Parameter(Mandatory)][string]$ExpectedDir
+  )
+  $res = New-Object System.Collections.Generic.List[string]
+  $wanted = @{}
+  foreach ($n in $DllNames) { $wanted[$n.ToLowerInvariant()] = $true }
+  $exp = $ExpectedDir.TrimEnd('\')
+  $seen = @{}
+
+  foreach ($view in @('Registry32', 'Registry64')) {
+    $hklm = $null
+    $clsid = $null
+    try {
+      $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]$view)
+      $clsid = $hklm.OpenSubKey('SOFTWARE\Classes\CLSID')
+      if ($null -eq $clsid) { continue }
+      foreach ($name in $clsid.GetSubKeyNames()) {
+        $ips = $null
+        try {
+          $ips = $clsid.OpenSubKey($name + '\InprocServer32')
+          if ($null -eq $ips) { continue }
+          $codebases = New-Object System.Collections.Generic.List[string]
+          $v = $ips.GetValue('CodeBase')
+          if ($v) { $codebases.Add([string]$v) }
+          foreach ($sn in $ips.GetSubKeyNames()) {
+            $sk = $ips.OpenSubKey($sn)
+            if ($null -ne $sk) {
+              try {
+                $v2 = $sk.GetValue('CodeBase')
+                if ($v2) { $codebases.Add([string]$v2) }
+              } finally { $sk.Close() }
+            }
+          }
+          foreach ($cb in $codebases) {
+            $local = $cb
+            try { if ($cb -match '^(?i)file:') { $local = ([Uri]$cb).LocalPath } } catch { }
+            $leaf = [System.IO.Path]::GetFileName($local)
+            if ([string]::IsNullOrEmpty($leaf) -or -not $wanted.ContainsKey($leaf)) { continue }
+            $folder = [System.IO.Path]::GetDirectoryName($local)
+            if ($folder -and ($folder.TrimEnd('\') -ine $exp)) {
+              $line = '{0} -> {1}' -f $leaf, $folder
+              if (-not $seen.ContainsKey($line)) { $seen[$line] = $true; $res.Add($line) }
+            }
+          }
+        } catch {
+        } finally {
+          if ($null -ne $ips) { $ips.Close() }
+        }
+      }
+    } catch {
+      Write-ST2Log ("Find-ST2StaleCodeBase vista {0}: {1}" -f $view, $_.Exception.Message) 'OBS'
+    } finally {
+      if ($null -ne $clsid) { $clsid.Close() }
+      if ($null -ne $hklm) { $hklm.Close() }
+    }
+  }
+  return @($res)
 }
 
 function Get-AssemblyLoadHint {
@@ -1547,7 +1911,7 @@ function Invoke-RegSvr32 {
   param(
     [Parameter(Mandatory)][string]$TargetPath
   )
-  if (-not (Test-Path -LiteralPath $TargetPath)) { return 4 }
+  if (-not (Test-Path -LiteralPath $TargetPath)) { return 9 }
   $regsvr = Get-RegSvr32Path
   # Invocacion directa: Start-Process distorsionaba exit codes (code=3 sistematico)
   $prev = $ErrorActionPreference
@@ -1592,12 +1956,27 @@ function Invoke-IcaclsGrant {
     [Parameter(Mandatory)][string]$Path,
     [Parameter(Mandatory)][string]$Identity
   )
+  # Identity: nombre o SID con prefijo * (ej. *S-1-1-0 = Everyone, independiente del idioma).
+  # /C = seguir ante errores de archivos puntuales (en uso, sin permiso).
   $prev = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
   try {
-    & icacls.exe $Path /grant "${Identity}:(OI)(CI)F" /T 2>&1 | Out-Null
-    if ($null -eq $LASTEXITCODE) { return 0 }
-    return [int]$LASTEXITCODE
+    $out = @(& icacls.exe $Path /grant "${Identity}:(OI)(CI)F" /T /C 2>&1)
+    $code = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
+    # Ultima linea con dos numeros = resumen "procesados N; fallidos M" (cualquier idioma)
+    $okN = -1
+    $failN = -1
+    $summary = $out | ForEach-Object { [string]$_ } | Where-Object { $_ -match '\d+\D+\d+' } | Select-Object -Last 1
+    if ($summary) {
+      $nums = [regex]::Matches($summary, '\d+')
+      if ($nums.Count -ge 2) { $okN = [int]$nums[0].Value; $failN = [int]$nums[1].Value }
+    }
+    Write-ST2Log ("icacls {0} exit={1} procesados={2} fallidos={3}" -f $Identity, $code, $okN, $failN) 'INFO'
+    if ($code -ne 0 -and $okN -gt 0) {
+      Write-ST2Log ("icacls: exit={0} pero hubo archivos procesados (fallidos={1}); se considera aplicado" -f $code, $failN) 'OBS'
+      return 0
+    }
+    return $code
   } catch {
     return 1
   } finally {
@@ -1736,6 +2115,25 @@ function Normalize-BejermanPath {
   return $null
 }
 
+function Test-ST2SafeInstallPath {
+  # Red de seguridad: sobre esta ruta se aplican icacls /T y registros. Nunca raiz de unidad ni carpetas del sistema.
+  param([string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+  $p = $Path.Trim().TrimEnd('\')
+  if ($p -match '^[A-Za-z]:$') { return $false }
+  if ($p -match '^\\\\[^\\]+(\\[^\\]+)?$') { return $false }
+  $win = Get-ST2WinDir
+  if ($p -ieq $win -or $p -like ($win + '\*')) { return $false }
+  $blocked = New-Object System.Collections.Generic.List[string]
+  foreach ($b in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:USERPROFILE, ($env:SystemDrive + '\Users'))) {
+    if (-not [string]::IsNullOrWhiteSpace($b)) { $blocked.Add($b.TrimEnd('\')) }
+  }
+  foreach ($b in $blocked) {
+    if ($p -ieq $b) { return $false }
+  }
+  return $true
+}
+
 function Get-BejermanRegValue {
   param(
     [Parameter(Mandatory)][string]$PreferredName,
@@ -1804,8 +2202,13 @@ function Get-RutaSB {
 
   foreach ($c in $candidates) {
     $n = Normalize-BejermanPath -PathValue $c
+    if ($n -and -not (Test-ST2SafeInstallPath -Path $n)) {
+      Write-ST2Log ("RutaSB rechazada (raiz de unidad o carpeta del sistema): {0}" -f $n) 'ERROR'
+      continue
+    }
     if ($n) {
-      Write-ST2Log ("RutaSB OK: {0}" -f $n)
+      $script:RutaSBOrigen = if ($fromReg -and $c -eq $fromReg) { 'registro' } else { 'ruta tipica (no vino del registro)' }
+      Write-ST2Log ("RutaSB OK: {0} origen={1}" -f $n, $script:RutaSBOrigen)
       return $n
     }
     Write-ST2Log ("RutaSB candidata invalida: {0}" -f $c) 'OBS'
@@ -1845,6 +2248,10 @@ function Show-Home {
   Write-HostFit -Text (Get-CenteredLine -Text 'Ruta del sistema:' -Width $w) -ForegroundColor Gray
   if ($script:RutaSB) {
     Write-HostFit -Text (Get-CenteredLine -Text $script:RutaSB -Width $w) -ForegroundColor Green
+    if ($script:RutaSBOrigen) {
+      $origenColor = if ($script:RutaSBOrigen -eq 'registro') { 'DarkGray' } else { 'Yellow' }
+      Write-HostFit -Text (Get-CenteredLine -Text ('(origen: {0})' -f $script:RutaSBOrigen) -Width $w) -ForegroundColor $origenColor
+    }
   } else {
     Write-HostFit -Text (Get-CenteredLine -Text '(no detectada)' -Width $w) -ForegroundColor Yellow
   }
@@ -1864,6 +2271,7 @@ function Show-MainMenu {
       '2 - Registracion y Desregistracion'
       '3 - Herramientas TEC'
       '4 - Ver resumen / informe de sesion'
+      '5 - Salir'
     )
     $menu = Read-MenuOption
     switch ($menu) {
@@ -1871,6 +2279,7 @@ function Show-MainMenu {
       '2' { Show-RegistracionMenu }
       '3' { Show-HerramientasMenu }
       '4' { Show-SessionLogReport; Ask-ExitOrContinue }
+      '5' { Write-ST2Log 'Session end (menu salir)'; exit 0 }
       default { continue }
     }
   }
@@ -1914,7 +2323,8 @@ function Show-HerramientasMenu {
       '6 - Lentitud Talonarios de RDP'
       '7 - Lentitud al Emitir/Imprimir en RDP'
       '8 - Inventario fechas y versiones (LOCAL)'
-      '9 - Menu Principal'
+      '9 - Reactivar DEP (OptIn)'
+      '10 - Menu Principal'
     )
     $menu = Read-MenuOption
     switch ($menu) {
@@ -1926,7 +2336,8 @@ function Show-HerramientasMenu {
       '6' { Invoke-FixLentitudTalonariosRdp; Ask-ExitOrContinue }
       '7' { Invoke-FixLentitudImpresionTerminalServer; Ask-ExitOrContinue }
       '8' { Invoke-ExportarInventarioLocal; Ask-ExitOrContinue }
-      '9' { return }
+      '9' { Invoke-SetDep -Mode OptIn; Ask-ExitOrContinue }
+      '10' { return }
       default { continue }
     }
   }
@@ -1985,11 +2396,12 @@ function Invoke-PlanillaTecnica {
 
   if (-not (Confirm-Action -Title 'La planilla tecnica va a aplicar estos cambios:' -Warnings @(
       'Permisos completos sobre la carpeta del sistema y registro Sistemas Bejerman (Todos / Everyone)'
-      'Ajuste de Control de cuentas de usuario'
+      'Desactiva el Control de cuentas de usuario (UAC): requiere reiniciar el equipo'
       'Compatibilidad para ejecutar como administrador los ejecutables del sistema'
       'Ajuste de conectividad para programas del sistema'
-      'Configuracion Regional Argentina (es-AR)'
+      'Configuracion Regional Argentina (es-AR) para el usuario de la sesion'
       'Configuracion de ODBC'
+      'Antes de aplicar se guarda un respaldo .reg de las claves tocadas (carpeta ST2 en TEMP)'
     ))) {
     Write-Host ''
     Write-Host 'Planilla cancelada por el usuario.' -ForegroundColor Yellow
@@ -2001,20 +2413,33 @@ function Invoke-PlanillaTecnica {
   Reset-StepCounters
   Write-Host ''
 
+  # Usuario de la sesion (con elevacion HKCU seria el del admin) y respaldo previo
+  $target = Get-TargetUserRegistryRoot
+  $intl = Join-Path $target.Root 'Control Panel\International'
+  $bkFiles = @(Backup-ST2RegKeys -Tag 'planilla' -Keys @(
+      'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+      'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers'
+      (ConvertTo-RegExePath -PsPath $intl)
+    ))
+  if ($bkFiles.Count -gt 0) {
+    Write-Host ('  Respaldo registro: {0} archivo(s) .reg en {1}' -f $bkFiles.Count, $script:LogDir) -ForegroundColor DarkGray
+  }
+  Write-Host ''
+
   # 1/5
   Write-Host '[1/5] Aplicando configuracion base del entorno...'
-  $c1 = Invoke-IcaclsGrant -Path $script:RutaSB -Identity 'Todos'
-  $c2 = Invoke-IcaclsGrant -Path $script:RutaSB -Identity 'Everyone'
+  Write-Host '      (los permisos de carpeta pueden demorar si la instalacion es grande)' -ForegroundColor DarkGray
+  # SID S-1-1-0 (Everyone): una sola pasada, sin depender del idioma del SO
+  $c1 = Invoke-IcaclsGrant -Path $script:RutaSB -Identity '*S-1-1-0'
   $cReg = Grant-BejermanRegistryEveryone
   $null = & reg.exe ADD 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' /v EnableLUA /t REG_DWORD /d 0 /f 2>$null
   $regOk = ($LASTEXITCODE -eq 0)
-  if ($c1 -ne 0) { Write-ST2Log ("icacls Todos fail code={0}" -f $c1) 'ERROR' }
-  if ($c2 -ne 0) { Write-ST2Log ("icacls Everyone fail code={0}" -f $c2) 'ERROR' }
+  if ($c1 -ne 0) { Write-ST2Log ("icacls Everyone (S-1-1-0) fail code={0}" -f $c1) 'ERROR' }
   if ($cReg -eq 1) { Write-ST2Log 'Reg ACL Sistemas Bejerman: no se pudo aplicar (se continua).' 'OBS' }
   elseif ($cReg -eq 2) { Write-ST2Log 'Reg ACL: no hay clave Sistemas Bejerman en HKLM' 'INFO' }
   if (-not $regOk) { Write-ST2Log 'EnableLUA reg fail' 'ERROR' }
-  # Carpeta: alcanza con Todos o Everyone. Registro: suave (OBS si falla; no tumba el paso).
-  $aclOk = ($c1 -eq 0 -or $c2 -eq 0)
+  # Carpeta: Everyone por SID. Registro: suave (OBS si falla; no tumba el paso).
+  $aclOk = ($c1 -eq 0)
   $regAclOk = ($cReg -eq 0)
   $regAclSkip = ($cReg -eq 2)
   $realBaseErr = 0
@@ -2090,7 +2515,6 @@ function Invoke-PlanillaTecnica {
   Write-Host '[4/5] Configurando parametros regionales...'
   $regOkCount = 0
   $regErrCount = 0
-  $intl = 'HKCU:\Control Panel\International'
   foreach ($kv in $script:RegionalSettings.GetEnumerator()) {
     try {
       Set-ItemProperty -LiteralPath $intl -Name $kv.Key -Value $kv.Value -Type String -Force -ErrorAction Stop
@@ -2102,7 +2526,7 @@ function Invoke-PlanillaTecnica {
   if ($regErrCount -gt 0) {
     Complete-Step -Status OBS -Message 'Regionales parciales.' -Detail ("ok={0} err={1}" -f $regOkCount, $regErrCount)
   } else {
-    Complete-Step -Status OK -Message 'Parametros regionales es-AR aplicados.' -Detail ("keys={0}" -f $regOkCount)
+    Complete-Step -Status OK -Message 'Parametros regionales es-AR aplicados.' -Detail ("keys={0} user={1}" -f $regOkCount, $target.Account)
   }
 
   # 5/5
@@ -2125,8 +2549,15 @@ function Invoke-PlanillaTecnica {
     Complete-Step -Status OK -Message 'Administradores ODBC abiertos.' -Detail ("count={0}" -f $odbcOpened)
   }
 
+  if ($regOk) {
+    Write-NoticeBox -Lines @(
+      'Se desactivo UAC (EnableLUA=0). Hay que'
+      'reiniciar el equipo para que tome el cambio.'
+    )
+  }
+
   Show-RoutineSummary -Title 'Planilla tecnica' `
-    -Description 'Aplica permisos de carpeta y registro Sistemas Bejerman (Todos/Everyone), desactiva UAC, AppCompat, firewall, regionales y abre ODBC. No toca DEP.'
+    -Description 'Aplica permisos de carpeta y registro Sistemas Bejerman (Everyone), desactiva UAC (requiere reinicio), AppCompat, firewall, regionales (usuario de la sesion) y abre ODBC. Respaldo .reg previo en carpeta ST2 (TEMP). No toca DEP.'
   Ask-ExitOrContinue
 }
 #endregion
@@ -2141,7 +2572,7 @@ function Invoke-RegistrarDlls {
 
   $allFail = New-Object System.Collections.Generic.List[string]
   $allSkip = New-Object System.Collections.Generic.List[string]
-  $totOk = 0; $totNoCom = 0; $totErr = 0; $totSkip = 0
+  $totOk = 0; $totNoCom = 0; $totErr = 0; $totSkip = 0; $totLoad = 0
 
   Push-Location $script:RutaSB
   try {
@@ -2151,11 +2582,14 @@ function Invoke-RegistrarDlls {
       Complete-Step -Status OBS -Message 'No se encontraron DLLs en la carpeta de instalacion.'
     } else {
       $r = Invoke-RegisterFiles -Files $dlls -Context 'DLL'
-      $totOk += $r.Ok; $totNoCom += $r.NoCom; $totErr += $r.Err; $totSkip += $r.Skip
+      $totOk += $r.Ok; $totNoCom += $r.NoCom; $totErr += $r.Err; $totSkip += $r.Skip; $totLoad += $r.Load
       foreach ($x in $r.FailList) { $allFail.Add($x) }
+      foreach ($x in $r.LoadList) { $allFail.Add($x) }
       foreach ($x in $r.SkipList) { $allSkip.Add($x) }
       if ($r.Err -gt 0) {
-        Complete-Step -Status ERROR -Message 'DLLs: hubo errores de registro.' -Detail ("ok={0} error={1}" -f $r.Ok, $r.Err)
+        Complete-Step -Status ERROR -Message 'DLLs: hubo errores de registro.' -Detail ("ok={0} error={1} no_carga={2}" -f $r.Ok, $r.Err, $r.Load)
+      } elseif ($r.Load -gt 0) {
+        Complete-Step -Status OBS -Message 'DLLs: algunas no cargan (dependencia faltante?).' -Detail ("ok={0} no_carga={1}" -f $r.Ok, $r.Load)
       } else {
         Complete-Step -Status OK -Message 'DLLs registradas.'
       }
@@ -2167,11 +2601,14 @@ function Invoke-RegistrarDlls {
       Complete-Step -Status OBS -Message 'No se encontraron OCX en la carpeta de instalacion.'
     } else {
       $r = Invoke-RegisterFiles -Files $ocxs -Context 'OCX'
-      $totOk += $r.Ok; $totNoCom += $r.NoCom; $totErr += $r.Err; $totSkip += $r.Skip
+      $totOk += $r.Ok; $totNoCom += $r.NoCom; $totErr += $r.Err; $totSkip += $r.Skip; $totLoad += $r.Load
       foreach ($x in $r.FailList) { $allFail.Add($x) }
+      foreach ($x in $r.LoadList) { $allFail.Add($x) }
       foreach ($x in $r.SkipList) { $allSkip.Add($x) }
       if ($r.Err -gt 0) {
-        Complete-Step -Status ERROR -Message 'OCX: hubo errores de registro.' -Detail ("ok={0} error={1}" -f $r.Ok, $r.Err)
+        Complete-Step -Status ERROR -Message 'OCX: hubo errores de registro.' -Detail ("ok={0} error={1} no_carga={2}" -f $r.Ok, $r.Err, $r.Load)
+      } elseif ($r.Load -gt 0) {
+        Complete-Step -Status OBS -Message 'OCX: algunos no cargan (dependencia faltante?).' -Detail ("ok={0} no_carga={1}" -f $r.Ok, $r.Load)
       } else {
         Complete-Step -Status OK -Message 'OCX registrados.'
       }
@@ -2192,10 +2629,14 @@ function Invoke-RegistrarDlls {
       Complete-Step -Status OBS -Message 'No se encontraron componentes de sistema a registrar.'
     } else {
       $r = Invoke-RegisterFiles -Files $sysFiles -Context 'SYS'
-      $totOk += $r.Ok; $totNoCom += $r.NoCom; $totErr += $r.Err; $totSkip += $r.Skip
+      $totOk += $r.Ok; $totNoCom += $r.NoCom; $totErr += $r.Err; $totSkip += $r.Skip; $totLoad += $r.Load
       foreach ($x in $r.FailList) { $allFail.Add($x) }
+      foreach ($x in $r.LoadList) { $allFail.Add($x) }
+      foreach ($x in $r.SkipList) { $allSkip.Add($x) }
       if ($r.Err -gt 0) {
-        Complete-Step -Status ERROR -Message 'Componentes de sistema con fallos.' -Detail ("ok={0} error={1}" -f $r.Ok, $r.Err)
+        Complete-Step -Status ERROR -Message 'Componentes de sistema con fallos.' -Detail ("ok={0} error={1} no_carga={2}" -f $r.Ok, $r.Err, $r.Load)
+      } elseif ($r.Load -gt 0) {
+        Complete-Step -Status OBS -Message 'Componentes de sistema: algunos no cargan.' -Detail ("ok={0} no_carga={1}" -f $r.Ok, $r.Load)
       } else {
         Complete-Step -Status OK -Message 'Componentes de sistema registrados.'
       }
@@ -2208,6 +2649,7 @@ function Invoke-RegistrarDlls {
   $counts = @{ ok = $totOk; error = $totErr }
   if ($totNoCom -gt 0) { $counts['omitidas_no_COM'] = $totNoCom }
   if ($totSkip -gt 0) { $counts['omitidas_nombre'] = $totSkip }
+  if ($totLoad -gt 0) { $counts['no_carga'] = $totLoad }
   Show-RoutineSummary -Title 'Registro DLLs/OCX' `
     -Description 'Registra DLL/OCX COM (SysWOW64). Las no-COM (Zip, OpenSSL, .NET, etc.) se omiten y no son error.' `
     -Counts $counts -FailList @($allFail) -SkipList @($allSkip)
@@ -2326,7 +2768,7 @@ function Invoke-RegistrarCrystal {
   )
   $allFail = New-Object System.Collections.Generic.List[string]
   $allSkip = New-Object System.Collections.Generic.List[string]
-  $totOk = 0; $totNoCom = 0; $totErr = 0; $totSkip = 0
+  $totOk = 0; $totNoCom = 0; $totErr = 0; $totSkip = 0; $totLoad = 0
 
   foreach ($c in $crystalDirs) {
     Write-Host $c.Label -ForegroundColor White
@@ -2340,11 +2782,14 @@ function Invoke-RegistrarCrystal {
       continue
     }
     $r = Invoke-RegisterFiles -Files $files -Context $c.Name
-    $totOk += $r.Ok; $totNoCom += $r.NoCom; $totErr += $r.Err; $totSkip += $r.Skip
+    $totOk += $r.Ok; $totNoCom += $r.NoCom; $totErr += $r.Err; $totSkip += $r.Skip; $totLoad += $r.Load
     foreach ($x in $r.FailList) { $allFail.Add(("[{0}] {1}" -f $c.Name, $x)) }
+    foreach ($x in $r.LoadList) { $allFail.Add(("[{0}] {1}" -f $c.Name, $x)) }
     foreach ($x in $r.SkipList) { $allSkip.Add(("[{0}] {1}" -f $c.Name, $x)) }
     if ($r.Err -gt 0) {
       Complete-Step -Status ERROR -Message ("{0}: con errores de registro." -f $c.Name)
+    } elseif ($r.Load -gt 0) {
+      Complete-Step -Status OBS -Message ("{0}: algunas librerias no cargan (dependencia faltante?)." -f $c.Name) -Detail ("no_carga={0}" -f $r.Load)
     } else {
       Complete-Step -Status OK -Message ("{0}: librerias procesadas." -f $c.Name)
     }
@@ -2359,10 +2804,13 @@ function Invoke-RegistrarCrystal {
   }
   if ($sysFiles.Count -gt 0) {
     $r = Invoke-RegisterFiles -Files $sysFiles -Context 'Crystal-SYS'
-    $totOk += $r.Ok; $totNoCom += $r.NoCom; $totErr += $r.Err
+    $totOk += $r.Ok; $totNoCom += $r.NoCom; $totErr += $r.Err; $totLoad += $r.Load
     foreach ($x in $r.FailList) { $allFail.Add($x) }
+    foreach ($x in $r.LoadList) { $allFail.Add($x) }
     if ($r.Err -gt 0) {
       Complete-Step -Status ERROR -Message ('Librerias de sistema en {0} con fallos.' -f (Split-Path $sysDir -Leaf))
+    } elseif ($r.Load -gt 0) {
+      Complete-Step -Status OBS -Message ('Librerias de sistema en {0}: algunas no cargan.' -f (Split-Path $sysDir -Leaf))
     } else {
       Complete-Step -Status OK -Message ('Librerias de sistema en {0}.' -f (Split-Path $sysDir -Leaf))
     }
@@ -2374,6 +2822,7 @@ function Invoke-RegistrarCrystal {
   $counts = @{ ok = $totOk; error = $totErr; exe_ok = $exeOk; exe_fail = $exeErr }
   if ($totNoCom -gt 0) { $counts['omitidas_no_COM'] = $totNoCom }
   if ($totSkip -gt 0) { $counts['omitidas_nombre'] = $totSkip }
+  if ($totLoad -gt 0) { $counts['no_carga'] = $totLoad }
   Show-RoutineSummary -Title 'Crystal Reports' `
     -Description 'Registra ejecutables Crystal y DLLs Crystal6/XI/XIMP. Las no-COM no son error.' `
     -Counts $counts -FailList @($allFail) -SkipList @($allSkip)
@@ -2385,25 +2834,38 @@ function Invoke-RegistrarTlb {
   Write-RoutineHeader -Title 'REGISTRAR TLB (SJ Y FLEX)'
   Reset-StepCounters
 
-  Write-Host '[1/4] Verificando prerequisitos...' -ForegroundColor White
+  Write-Host '[1/5] Verificando prerequisitos...' -ForegroundColor White
   $regAsm = Get-RegAsmPath
-  $eflex = Get-EflexWebDir
+  $eflexInfo = Get-EflexWebInfo
+  $eflex = $eflexInfo.Dir
   if (-not $regAsm) {
     Complete-Step -Status ERROR -Message 'RegAsm no disponible.'
     Show-RoutineSummary -Title 'TLB'
     return
   }
   if (-not $eflex) {
-    Complete-Step -Status ERROR -Message 'Carpeta EflexWeb no encontrada.'
+    Complete-Step -Status ERROR -Message 'Carpeta EflexWeb no encontrada.' -Detail ('Se busco en: {0}\EflexWeb, Program Files, Program Files (x86) y raiz de discos.' -f $script:RutaSB)
     Show-RoutineSummary -Title 'TLB'
     return
   }
-  Complete-Step -Status OK -Message 'Prerequisitos OK.' -Detail $eflex
+  Write-Host ('  EflexWeb: {0}  (DLL esperadas: {1}/{2})' -f $eflex, $eflexInfo.Score, $eflexInfo.Total) -ForegroundColor DarkGray
+  $prereqObs = New-Object System.Collections.Generic.List[string]
+  if ($script:RutaSB -and -not $eflex.StartsWith($script:RutaSB, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $prereqObs.Add(('EflexWeb esta fuera de la ruta del sistema ({0})' -f $script:RutaSB))
+  }
+  if (@($eflexInfo.Others).Count -gt 0) {
+    $prereqObs.Add(('Tambien hay DLL de Eflex en: {0}' -f (@($eflexInfo.Others) -join ' ; ')))
+  }
+  if ($prereqObs.Count -gt 0) {
+    Complete-Step -Status OBS -Message 'Prerequisitos OK (revisar carpeta EflexWeb).' -Detail (@($prereqObs) -join ' | ')
+  } else {
+    Complete-Step -Status OK -Message 'Prerequisitos OK.' -Detail $eflex
+  }
 
-  Write-Host '[2/4] Posicionando utilidades de registro...' -ForegroundColor White
+  Write-Host '[2/5] Posicionando utilidades de registro...' -ForegroundColor White
   Complete-Step -Status OK -Message 'RegAsm listo.' -Detail $regAsm
 
-  Write-Host '[3/4] Registrando TLB (principal)...' -ForegroundColor White
+  Write-Host '[3/5] Registrando TLB (principal)...' -ForegroundColor White
   $ok = 0
   $err = 0
   $missing = 0
@@ -2443,7 +2905,7 @@ function Invoke-RegistrarTlb {
     Complete-Step -Status OK -Message 'TLB principales registradas.'
   }
 
-  Write-Host '[4/4] Registrando TLB (complementarias)...' -ForegroundColor White
+  Write-Host '[4/5] Registrando TLB (complementarias)...' -ForegroundColor White
   $ok2 = 0
   $err2 = 0
   $missing2 = 0
@@ -2479,6 +2941,20 @@ function Invoke-RegistrarTlb {
     Complete-Step -Status OK -Message 'TLB complementarias OK (algunas omitidas sin COM).' -Detail ("ok={0} omitidas={1}" -f $ok2, $skip2)
   } else {
     Complete-Step -Status OK -Message 'TLB complementarias registradas.'
+  }
+
+  Write-Host '[5/5] Verificando registro COM (rutas viejas)...' -ForegroundColor White
+  $dllNames = @()
+  foreach ($t in (@($script:TlbPrincipal) + @($script:TlbComplementarias))) { $dllNames += [string]$t.Dll }
+  $stale = @(Find-ST2StaleCodeBase -DllNames $dllNames -ExpectedDir $eflex)
+  if ($stale.Count -gt 0) {
+    Complete-Step -Status OBS -Message 'Hay registros COM que apuntan a otra carpeta.' -Detail ('esperada={0} | ej: {1}' -f $eflex, ((@($stale) | Select-Object -First 3) -join ' ; '))
+    foreach ($s in $stale) {
+      $failList.Add(('Registro COM viejo: {0}' -f $s))
+      Write-ST2Log ("Registro COM viejo: {0}" -f $s) 'OBS'
+    }
+  } else {
+    Complete-Step -Status OK -Message 'Registro COM apunta a la carpeta actual.'
   }
 
   Write-RoutineFooter -Title 'REGISTRO DE TLBS COMPLETADO'
@@ -2530,10 +3006,7 @@ function Invoke-CerrarBejerman {
   } else {
     'FINALIZAR PROCESOS (SESION ACTUAL)'
   }
-  Write-Host '===============================================' -ForegroundColor DarkCyan
-  Write-Host ("  >>  {0}" -f $titulo) -ForegroundColor Cyan
-  Write-Host '===============================================' -ForegroundColor DarkCyan
-  Write-Host ''
+  Write-RoutineHeader -Title $titulo
   Reset-StepCounters
 
   Write-Host '[1/1] Ejecutando cierre de procesos Bejerman...'
@@ -2558,6 +3031,23 @@ function Invoke-CerrarBejerman {
     }
   }
 
+  if ($targets.Count -gt 0) {
+    $listNames = @($targets | Select-Object -ExpandProperty ProcessName -Unique | Sort-Object)
+    $nSessions = @($targets | Select-Object -ExpandProperty SessionId -Unique).Count
+    $warn = @(
+      ('Procesos: {0}' -f ($listNames -join ', '))
+      ('Cantidad: {0} en {1} sesion(es)' -f $targets.Count, $nSessions)
+      'Se pierden los datos no guardados en esos programas'
+    )
+    if ($listNames -contains 'MSACCESS') { $warn += 'Incluye Microsoft Access (puede ser ajeno a Bejerman)' }
+    if (-not (Confirm-Action -Title 'Se van a finalizar procesos:' -Warnings $warn)) {
+      Write-Host ''
+      Write-Host 'Operacion cancelada.' -ForegroundColor Yellow
+      Write-ST2Log ("Kill {0} cancelado por el usuario" -f $Scope)
+      return
+    }
+  }
+
   $killed = 0
   $killedNames = @()
   if ($targets.Count -gt 0) {
@@ -2574,11 +3064,9 @@ function Invoke-CerrarBejerman {
     Complete-Step -Status OK -Message ('Procesos finalizados: {0}.' -f $killed) -Detail ($killedNames -join ', ')
   }
 
-  Write-Host '===============================================' -ForegroundColor DarkCyan
-  Write-Host '   CIERRE DE PROCESOS COMPLETADO'
-  Write-Host '===============================================' -ForegroundColor DarkCyan
+  Write-RoutineFooter -Title 'CIERRE DE PROCESOS COMPLETADO'
   Show-RoutineSummary -Title ('Kill {0}' -f $Scope) `
-    -Description $(if ($Scope -eq 'System') { 'Cierra procesos Bejerman de toda la PC (sin confirmacion).' } else { 'Cierra procesos Bejerman de la sesion actual.' }) `
+    -Description $(if ($Scope -eq 'System') { 'Cierra procesos Bejerman de toda la PC (con confirmacion previa).' } else { 'Cierra procesos Bejerman de la sesion actual.' }) `
     -Counts @{ finalizados = $killed }
 }
 
@@ -2589,7 +3077,8 @@ function Invoke-SetDep {
   )
   Clear-Host
   Expand-ConsoleForWork
-  $label = if ($Mode -eq 'OptIn') { 'ACTIVAR DEP (OptIn)' } else { 'DESACTIVAR DEP (AlwaysOff)' }
+  $label = if ($Mode -eq 'OptIn') { 'REACTIVAR DEP (OptIn)' } else { 'DESACTIVAR DEP (AlwaysOff)' }
+  Write-RoutineHeader -Title $label
   if (-not (Confirm-Action -Title ("ATENCION: {0}" -f $label) -Warnings @(
       'Modifica la configuracion de arranque (bcdedit)'
       'Puede requerir reinicio para aplicar del todo'
@@ -2605,8 +3094,14 @@ function Invoke-SetDep {
     Complete-Step -Status ERROR -Message 'bcdedit fallo.' -Detail ("mode={0} exit={1}" -f $Mode, $code)
   } else {
     Complete-Step -Status OK -Message ("DEP configurado: {0}." -f $Mode)
+    Write-NoticeBox -Lines @(
+      'Reiniciar el equipo para que el cambio de DEP'
+      'tome efecto por completo.'
+    )
   }
-  Show-RoutineSummary -Title 'DEP'
+  Write-RoutineFooter -Title 'CONFIGURACION DE DEP COMPLETADA'
+  Show-RoutineSummary -Title 'DEP' `
+    -Description ('bcdedit /set {{current}} nx {0}. Requiere reiniciar el equipo.' -f $Mode)
 }
 
 function Invoke-QuitarCompatibilidad {
@@ -2645,7 +3140,7 @@ function Invoke-QuitarCompatibilidad {
   Write-RoutineFooter -Title 'QUITAR COMPATIBILIDAD COMPLETADO'
   Show-RoutineSummary -Title 'Quitar compatibilidad' `
     -Description 'Quita flags RUNASADMIN de ejecutables Bejerman conocidos en AppCompat Layers.' `
-    -Counts @{ revisadas = $total; eliminadas = $removed }
+    -Counts @{ revisadas = $total; compat_eliminadas = $removed }
 }
 
 function Get-UpdatesPackageFolders {
@@ -2694,8 +3189,8 @@ function Resolve-UpdatesLocalTarget {
   )
   $rel = $RelativePath.TrimStart('\')
   if ($DestKind -eq 'WinSys') {
-    # Segun campo: {winsys} siempre vs C:\Windows\SysWOW64
-    return (Join-Path (Join-Path $env:WINDIR 'SysWOW64') $rel)
+    # {winsys} -> SysWOW64 (o System32 en x86)
+    return (Join-Path (Get-SysRegDir) $rel)
   }
   return (Join-Path $RutaSB $rel)
 }
@@ -2790,13 +3285,15 @@ function Invoke-CompararUpdatesFechas {
 
   $relevantes = New-Object System.Collections.Generic.List[object]
   $localNuevos = New-Object System.Collections.Generic.List[object]
+  # Tolerancia: SMB/FAT redondean mtime (1-2 s); evita falsos positivos
+  $tolSec = 2
 
   foreach ($key in ($byDest.Keys | Sort-Object)) {
     $row = $byDest[$key]
     $dst = $row.Destino
     $u = $row.FechaUpdatesRaw
     $labelArch = if ($row.DestKind -eq 'WinSys') {
-      ('{0} => C:\Windows\SysWOW64\{0}' -f $row.Archivo)
+      ('{0} => {1}' -f $row.Archivo, $dst)
     } else {
       $row.Archivo
     }
@@ -2814,7 +3311,7 @@ function Invoke-CompararUpdatesFechas {
     }
 
     $l = (Get-Item -LiteralPath $dst).LastWriteTime
-    if ($u -gt $l) {
+    if (($u - $l).TotalSeconds -gt $tolSec) {
       [void]$relevantes.Add([pscustomobject]@{
           Tipo         = 'Updates mas nuevo'
           Carpeta      = $row.Carpeta
@@ -2823,7 +3320,7 @@ function Invoke-CompararUpdatesFechas {
           FechaLocal   = $l.ToString('yyyy-MM-dd HH:mm:ss')
           Destino      = $dst
         })
-    } elseif ($l -gt $u) {
+    } elseif (($l - $u).TotalSeconds -gt $tolSec) {
       [void]$localNuevos.Add([pscustomobject]@{
           Tipo         = 'Local mas nuevo'
           Carpeta      = $row.Carpeta
@@ -3231,13 +3728,10 @@ function Invoke-MostrarUnidadesRed {
     Complete-Step -Status ERROR -Message 'No se pudo escribir en el registro.' -Detail $_.Exception.Message
   }
 
-  Write-Host ''
-  Write-Host '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!' -ForegroundColor Yellow
-  Write-Host '  IMPORTANTE' -ForegroundColor Yellow
-  Write-Host '  Luego de ejecutar el proceso, hay que' -ForegroundColor Yellow
-  Write-Host '  reiniciar el equipo para que tome el cambio.' -ForegroundColor Yellow
-  Write-Host '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!' -ForegroundColor Yellow
-  Write-Host ''
+  Write-NoticeBox -Lines @(
+    'Luego de ejecutar el proceso, hay que'
+    'reiniciar el equipo para que tome el cambio.'
+  )
 
   Write-RoutineFooter -Title 'MOSTRAR UNIDADES DE RED COMPLETADO'
   Show-RoutineSummary -Title 'Mostrar Unidades de RED en Bejerman' `
@@ -3312,6 +3806,13 @@ function Invoke-FixLentitudImpresionTerminalServer {
     return
   }
 
+  $bk = @(Backup-ST2RegKeys -Tag 'devices' -Keys @((ConvertTo-RegExePath -PsPath $key)))
+  if ($bk.Count -gt 0) {
+    Write-Host ('  Respaldo: {0}' -f $bk[0]) -ForegroundColor DarkGray
+  } else {
+    Write-Host '  [OBS] No se pudo crear el respaldo .reg de Devices.' -ForegroundColor Yellow
+  }
+
   try {
     $props = Get-ItemProperty -LiteralPath $key -ErrorAction Stop
     $names = @($props.PSObject.Properties |
@@ -3340,13 +3841,10 @@ function Invoke-FixLentitudImpresionTerminalServer {
     Complete-Step -Status ERROR -Message 'No se pudo leer/limpiar Devices.' -Detail $_.Exception.Message
   }
 
-  Write-Host ''
-  Write-Host '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!' -ForegroundColor Yellow
-  Write-Host '  IMPORTANTE' -ForegroundColor Yellow
-  Write-Host '  Luego de ejecutar el proceso, hay que cerrar' -ForegroundColor Yellow
-  Write-Host '  la sesion de Windows y volver a iniciarla.' -ForegroundColor Yellow
-  Write-Host '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!' -ForegroundColor Yellow
-  Write-Host ''
+  Write-NoticeBox -Lines @(
+    'Luego de ejecutar el proceso, hay que cerrar'
+    'la sesion de Windows y volver a iniciarla.'
+  )
 
   Write-RoutineFooter -Title 'LENTITUD EMITIR/IMPRIMIR RDP COMPLETADO'
   Show-RoutineSummary -Title 'Lentitud al Emitir/Imprimir en RDP' `
@@ -3359,10 +3857,27 @@ function Invoke-FixLentitudImpresionTerminalServer {
 #region Main
 function Start-ST2 {
   Test-ST2PowerShellVersion
-  Request-ST2Access
-  Request-Elevation
-  Initialize-Console
+
+  # Etapa de arranque (ventana oculta): si algo falla aca, avisar en vez de quedar invisible.
+  # Solo cubre acceso/elevacion/consola; las rutinas de los menus quedan FUERA (sus errores no abortan la sesion).
+  try {
+    if (Test-ST2RelaunchLoop) {
+      throw ('Se detecto un bucle de relanzamientos (el proceso no obtiene permisos de administrador o no puede iniciar). Cierre esta ventana y ejecute ST2-PS.bat con "Ejecutar como administrador" o consulte a soporte. ' + (Get-ST2StartupInfo))
+    }
+    Restart-ST2InConhost
+    if (-not (Test-ST2Win32Helper)) {
+      throw 'No se pudo inicializar el manejo de ventana (modo restringido de PowerShell o antivirus). Ejecute ST2 desde una consola visible o consulte a soporte.'
+    }
+    Request-ST2Access
+    Request-Elevation
+    Initialize-Console
+  } catch {
+    Show-ST2Fatal -Message ('Error al iniciar: ' + $_.Exception.Message)
+    exit 1
+  }
+
   Initialize-ST2Log
+  Write-ST2Environment
 
   $script:RutaSB = Get-RutaSB
   if (-not $script:RutaSB) {
